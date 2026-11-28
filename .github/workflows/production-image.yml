@@ -106,12 +106,10 @@ jobs:
 
       - run: gcloud auth configure-docker "${IMAGE_REPO%%/*}" --quiet
 
-      # Registry tags are immutable, so the build cache lives in GitHub Actions, not the registry.
+      # No external layer cache: nothing is imported from, or exported to, a
+      # cache that other workflow runs can write.
       - name: Build and push
-        run: >-
-          docker buildx bake --push all
-          --set '*.cache-from=type=gha,scope=production'
-          --set '*.cache-to=type=gha,scope=production,mode=max'
+        run: docker buildx bake --push all
 
       - id: summary
         name: Summary
