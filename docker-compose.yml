@@ -70,6 +70,7 @@ services:
       CHALLENGE_TTL_SECS: ${CHALLENGE_TTL_SECS:-300}
       AUTH_RATE_LIMIT: ${AUTH_RATE_LIMIT:-30}
       AUTH_RATE_WINDOW_SECS: ${AUTH_RATE_WINDOW_SECS:-60}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       AUTH_ENABLED: ${AUTH_ENABLED:-false}
       ENFORCE_AUTH: ${ENFORCE_AUTH:-false}
       IOS_PACKAGE_NAMES: ${IOS_PACKAGE_NAMES:-}
@@ -295,6 +296,7 @@ services:
       SPECULATIVE_INDEXING_ENABLED: ${SPECULATIVE_INDEXING_ENABLED:-true}
       SEARCH_RATE_LIMIT: ${SEARCH_RATE_LIMIT:-60}
       SEARCH_RATE_LIMIT_WINDOW_SECS: ${SEARCH_RATE_LIMIT_WINDOW_SECS:-60}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       # Proof-of-compute gate on public search, OFF by default. When enabled the
       # gate is either-or: a valid device-attestation JWT satisfies search just as
       # a solved puzzle does, so the shipping apps (which authenticate search)
