@@ -13,3 +13,14 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+
+  - package-ecosystem: docker
+    directory: "/"
+    cooldown:
+      default-days: 7
+    schedule:
+      interval: weekly
+    ignore:
+      # The rust image's version moves with rust-toolchain.toml, by hand.
+      - dependency-name: rust
+        update-types: [version-update:semver-major, version-update:semver-minor]
