@@ -32,6 +32,8 @@ pub struct Config {
     /// Max requests per client per window on the unauthenticated auth routes.
     pub auth_rate_limit: u32,
     pub auth_rate_window: Duration,
+    /// `X-Forwarded-For` entries trusted proxies append after the client address.
+    pub trusted_proxy_hops: u8,
     /// Master attestation switch; `false` makes platform attestation a no-op
     /// (the sr25519 account proof still runs).
     pub auth_enabled: bool,
@@ -233,6 +235,9 @@ impl Config {
             challenge_ttl: Duration::from_secs(parse_var("CHALLENGE_TTL_SECS", "300")?),
             auth_rate_limit: parse_var("AUTH_RATE_LIMIT", "30")?,
             auth_rate_window: Duration::from_secs(parse_var("AUTH_RATE_WINDOW_SECS", "60")?),
+            trusted_proxy_hops: http_common::config::trusted_proxy_hops(
+                &std::env::var("TRUSTED_PROXY_HOPS").unwrap_or_else(|_| "0".to_string()),
+            )?,
             auth_enabled,
             enforce_auth,
             queue_enabled: env_bool("QUEUE_ENABLED", false)?,
@@ -291,6 +296,7 @@ impl Config {
             challenge_ttl: Duration::from_secs(300),
             auth_rate_limit: 1_000,
             auth_rate_window: Duration::from_secs(60),
+            trusted_proxy_hops: 0,
             auth_enabled: false,
             enforce_auth: false,
             queue_enabled: false,
