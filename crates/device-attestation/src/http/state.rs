@@ -59,7 +59,8 @@ impl AppState {
         let limiter = RateLimiter::new(
             RateLimiterConfig::default()
                 .set_window_secs(config.auth_rate_window.as_secs())
-                .set_max_burst(config.auth_rate_limit),
+                .set_max_burst(config.auth_rate_limit)
+                .set_trusted_proxy_hops(config.trusted_proxy_hops),
         )
         .expect("rate limiter config validated during startup");
         let crl = CrlCache::new(

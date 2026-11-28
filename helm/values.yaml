@@ -184,6 +184,7 @@ workloads:
       CHALLENGE_TTL_SECS: "300"
       AUTH_RATE_LIMIT: "30"
       AUTH_RATE_WINDOW_SECS: "60"
+      TRUSTED_PROXY_HOPS: "0"
       AUTH_ENABLED: "false"
       ENFORCE_AUTH: "false"
       # true answers POST /api/v1/usernames with 503 INTAKE_PAUSED, to drain the
@@ -276,6 +277,7 @@ workloads:
       AUTH_ENABLED: "false"
       AUTH_RATE_LIMIT: "30"
       AUTH_RATE_WINDOW_SECS: "60"
+      TRUSTED_PROXY_HOPS: "0"
       CHALLENGE_TTL_SECS: "300"
       DEVICE_CHECK_IOS_ENABLED: "false"
       DEVICE_CHECK_KEY_ID: ""
@@ -459,6 +461,7 @@ workloads:
       POC_ENABLED: "false"
       SEARCH_RATE_LIMIT: "60"
       SEARCH_RATE_LIMIT_WINDOW_SECS: "60"
+      TRUSTED_PROXY_HOPS: "0"
       STORAGE_PAGE_SIZE: "1000"
       SYNC_INTERVAL_SECS: "30"
       SPECULATIVE_INDEXING_ENABLED: "true"

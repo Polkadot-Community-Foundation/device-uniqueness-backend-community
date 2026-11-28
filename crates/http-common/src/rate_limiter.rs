@@ -1,4 +1,5 @@
 use axum::extract::Request;
+use axum::http::HeaderMap;
 pub use config::Config;
 use governor::{
     clock::{self, Clock, QuantaClock},
@@ -6,6 +7,7 @@ use governor::{
 };
 use state_store::MokaStateStore;
 use std::{
+    net::IpAddr,
     num::NonZeroU32,
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -28,6 +30,7 @@ pub struct RateLimiter {
     limiter: Arc<governor::RateLimiter<String, MokaStateStore, clock::QuantaClock>>,
     credits: moka::sync::Cache<String, Arc<AtomicU32>>,
     max_burst: u32,
+    trusted_proxy_hops: u8,
 }
 
 impl RateLimiter {
@@ -60,6 +63,7 @@ impl RateLimiter {
                 limiter: Arc::new(state),
                 credits,
                 max_burst: config.max_burst,
+                trusted_proxy_hops: config.trusted_proxy_hops,
             }
         })
     }
@@ -104,6 +108,13 @@ impl RateLimiter {
     /// extracts IP from request
     pub fn client_ip(&self, req: &Request) -> String {
         let headers = req.headers();
+        if self.trusted_proxy_hops > 0 {
+            // Behind configured proxies only their `X-Forwarded-For` entries are
+            // trusted; the single-value headers below are client-settable there.
+            return forwarded_client(headers, self.trusted_proxy_hops)
+                .map_or_else(|| "unknown".to_owned(), |addr| addr.to_string());
+        }
+
         if let Ok(addr) = client_ip::rightmost_x_forwarded_for(headers) {
             return addr.to_string();
         };
@@ -118,6 +129,21 @@ impl RateLimiter {
 
         "unknown".to_owned()
     }
+}
+
+/// The `X-Forwarded-For` entry `hops` places left of the rightmost one, across
+/// every header line in order. Only that suffix is read, from the right, so the
+/// entries further left, which may be client-supplied, are neither chosen nor
+/// decoded. A chain too short to hold the client address, or a value at that
+/// position that is not an IP address, yields `None`.
+fn forwarded_client(headers: &HeaderMap, hops: u8) -> Option<IpAddr> {
+    let entry = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .flat_map(|value| value.as_bytes().rsplit(|byte| *byte == b','))
+        .nth(usize::from(hops))?;
+    std::str::from_utf8(entry).ok()?.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -192,5 +218,154 @@ mod test {
             .wait_time_from(limit.current_time())
             .as_secs();
         assert!(timeout > 0);
+    }
+
+    fn request(forwarded_for: &[&str], other: &[(&str, &str)]) -> axum::extract::Request {
+        let mut builder = axum::http::Request::builder().uri("/");
+        for value in forwarded_for {
+            builder = builder.header("x-forwarded-for", *value);
+        }
+        for (name, value) in other {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(axum::body::Body::empty()).unwrap()
+    }
+
+    fn limiter(hops: u8) -> RateLimiter {
+        RateLimiter::new(Config::default().set_trusted_proxy_hops(hops)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn without_trusted_hops_the_rightmost_entry_is_the_client() {
+        let limit = limiter(0);
+        let req = request(&["203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limit.client_ip(&req), "198.51.100.1");
+        let req = request(&[], &[("cf-connecting-ip", "192.0.2.9")]);
+        assert_eq!(limit.client_ip(&req), "192.0.2.9");
+        assert_eq!(limit.client_ip(&request(&[], &[])), "unknown");
+    }
+
+    #[tokio::test]
+    async fn one_hop_skips_the_load_balancer_address() {
+        let req = request(&["203.0.113.7,198.51.100.1"], &[]);
+        assert_eq!(limiter(1).client_ip(&req), "203.0.113.7");
+        let req = request(&["  203.0.113.7 , 198.51.100.1 "], &[]);
+        assert_eq!(limiter(1).client_ip(&req), "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn two_hops_skip_both_proxy_addresses() {
+        let req = request(&["203.0.113.7, 198.51.100.1, 10.0.0.5"], &[]);
+        assert_eq!(limiter(2).client_ip(&req), "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn a_client_supplied_prefix_is_never_chosen() {
+        let limit = limiter(1);
+        let req = request(&["6.6.6.6, 7.7.7.7, 203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limit.client_ip(&req), "203.0.113.7");
+        // A prefix sent as its own header line counts the same way.
+        let req = request(&["6.6.6.6, 7.7.7.7", "203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limit.client_ip(&req), "203.0.113.7");
+        // Rotating the prefix does not rotate the key.
+        let req = request(&["8.8.8.8, 203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limit.client_ip(&req), "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn ipv6_entries_are_parsed() {
+        let req = request(&["2001:db8::7, 2600:1901::1"], &[]);
+        assert_eq!(limiter(1).client_ip(&req), "2001:db8::7");
+    }
+
+    #[tokio::test]
+    async fn with_trusted_hops_only_forwarded_for_is_read() {
+        let limit = limiter(1);
+        let spoofable = [
+            ("cf-connecting-ip", "192.0.2.9"),
+            ("true-client-ip", "192.0.2.10"),
+        ];
+        assert_eq!(limit.client_ip(&request(&[], &spoofable)), "unknown");
+        assert_eq!(limit.client_ip(&request(&[], &[])), "unknown");
+    }
+
+    #[tokio::test]
+    async fn a_chain_without_room_for_the_client_is_unknown() {
+        assert_eq!(
+            limiter(1).client_ip(&request(&["203.0.113.7"], &[])),
+            "unknown"
+        );
+        let req = request(&["203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limiter(2).client_ip(&req), "unknown");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_entry_in_the_client_position_is_unknown() {
+        let limit = limiter(1);
+        let req = request(&["6.6.6.6, not-an-ip, 198.51.100.1"], &[]);
+        assert_eq!(limit.client_ip(&req), "unknown");
+        let req = request(&["6.6.6.6, , 198.51.100.1"], &[]);
+        assert_eq!(limit.client_ip(&req), "unknown");
+    }
+
+    fn request_with_raw(lines: &[&[u8]], other: &[(&str, &str)]) -> axum::extract::Request {
+        let mut req = request(&[], other);
+        for line in lines {
+            req.headers_mut().append(
+                "x-forwarded-for",
+                axum::http::HeaderValue::from_bytes(line).unwrap(),
+            );
+        }
+        req
+    }
+
+    #[tokio::test]
+    async fn without_trusted_hops_only_the_last_line_counts() {
+        let limit = limiter(0);
+        let req = request(&["203.0.113.7", "198.51.100.1, 198.51.100.2"], &[]);
+        assert_eq!(limit.client_ip(&req), "198.51.100.2");
+        let req = request(
+            &["198.51.100.1, not-an-ip"],
+            &[("cf-connecting-ip", "192.0.2.9")],
+        );
+        assert_eq!(limit.client_ip(&req), "192.0.2.9");
+        let req = request(&[], &[("true-client-ip", "192.0.2.10")]);
+        assert_eq!(limit.client_ip(&req), "192.0.2.10");
+        let req = request_with_raw(&[b"\xff"], &[("cf-connecting-ip", "192.0.2.9")]);
+        assert_eq!(limit.client_ip(&req), "192.0.2.9");
+    }
+
+    #[tokio::test]
+    async fn a_non_ascii_client_line_does_not_hide_the_trusted_entries() {
+        let req = request_with_raw(&[b"\xff\xfe", b"203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limiter(1).client_ip(&req), "203.0.113.7");
+        let req = request_with_raw(&[b"\xff, 203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limiter(1).client_ip(&req), "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn the_trusted_suffix_may_span_header_lines() {
+        let req = request(&["6.6.6.6, 203.0.113.7", "198.51.100.1"], &[]);
+        assert_eq!(limiter(1).client_ip(&req), "203.0.113.7");
+        let req = request(&["6.6.6.6", "", "203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limiter(1).client_ip(&req), "203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn only_bare_addresses_are_accepted_in_the_client_position() {
+        let limit = limiter(1);
+        for entry in ["203.0.113.7:5678", "[2001:db8::7]", "fe80::1%eth0", ""] {
+            let req = request(&[&format!("{entry}, 198.51.100.1")], &[]);
+            assert_eq!(limit.client_ip(&req), "unknown", "{entry:?}");
+        }
+        let req = request(&["::ffff:203.0.113.7, 198.51.100.1"], &[]);
+        assert_eq!(limit.client_ip(&req), "::ffff:203.0.113.7");
+    }
+
+    #[tokio::test]
+    async fn the_largest_hop_count_is_honoured() {
+        let suffix = ["10.0.0.1"; 8].join(", ");
+        let req = request(&[&format!("6.6.6.6, 203.0.113.7, {suffix}")], &[]);
+        assert_eq!(limiter(8).client_ip(&req), "203.0.113.7");
     }
 }
