@@ -48,6 +48,31 @@ where
     Ok(value)
 }
 
+/// Largest accepted `TRUSTED_PROXY_HOPS`: a bigger value is far more likely a
+/// typo than a real proxy chain.
+pub const MAX_TRUSTED_PROXY_HOPS: u8 = 8;
+
+/// Parse `TRUSTED_PROXY_HOPS`, the number of `X-Forwarded-For` entries trusted
+/// proxies append to the right of the client address (see
+/// `rate_limiter::Config::set_trusted_proxy_hops`).
+pub fn trusted_proxy_hops(raw: &str) -> Result<u8, ConfigError> {
+    const KEY: &str = "TRUSTED_PROXY_HOPS";
+    let hops: u8 =
+        raw.trim()
+            .parse()
+            .map_err(|e: std::num::ParseIntError| ConfigError::Invalid {
+                key: KEY,
+                reason: e.to_string(),
+            })?;
+    if hops > MAX_TRUSTED_PROXY_HOPS {
+        return Err(ConfigError::Invalid {
+            key: KEY,
+            reason: format!("must be at most {MAX_TRUSTED_PROXY_HOPS}"),
+        });
+    }
+    Ok(hops)
+}
+
 /// Load verify-only key material: `JWT_JWKS_JSON` (an inline JWKS document, as
 /// served by device-attestation at `/.well-known/jwks.json`) wins; otherwise
 /// `JWT_ED25519_PUBLIC_KEY` (32-byte hex, optional `0x`) pins a single key.
@@ -90,6 +115,29 @@ fn jwt_verifier_from_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_proxy_hops_accepts_zero_to_the_maximum() {
+        assert_eq!(trusted_proxy_hops("0").unwrap(), 0);
+        assert_eq!(trusted_proxy_hops(" 1 ").unwrap(), 1);
+        assert_eq!(trusted_proxy_hops("8").unwrap(), MAX_TRUSTED_PROXY_HOPS);
+    }
+
+    #[test]
+    fn trusted_proxy_hops_rejects_out_of_range_and_garbage() {
+        for raw in ["9", "-1", "", "one", "1.5"] {
+            assert!(
+                matches!(
+                    trusted_proxy_hops(raw),
+                    Err(ConfigError::Invalid {
+                        key: "TRUSTED_PROXY_HOPS",
+                        ..
+                    })
+                ),
+                "{raw:?} must be rejected"
+            );
+        }
+    }
 
     #[test]
     fn rejects_zero_operational_values() {

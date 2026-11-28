@@ -111,7 +111,8 @@ pub async fn build_state(
     let limiter = RateLimiter::new(
         rate_limiter::Config::default()
             .set_window_secs(config.search_rate_limit_window_secs.into())
-            .set_max_burst(config.search_rate_limit),
+            .set_max_burst(config.search_rate_limit)
+            .set_trusted_proxy_hops(config.trusted_proxy_hops),
     )
     .expect("rate limiter config validated during startup");
     let mut state = AppState::new(pool.clone(), chain, freshness, limiter);
