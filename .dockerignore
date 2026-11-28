@@ -5,3 +5,5 @@ target
 docs
 .env
 *.log
+# Credentials file that google-github-actions/auth writes into the workspace.
+gha-creds-*.json
