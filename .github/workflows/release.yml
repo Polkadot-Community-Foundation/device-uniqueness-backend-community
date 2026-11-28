@@ -129,7 +129,7 @@ jobs:
       - name: Build the release binary
         env:
           DUB_NETWORK: ${{ matrix.network }}
-        run: cargo build --release -p dub
+        run: cargo build --locked --release -p dub
       - name: Package the binary
         env:
           VERSION: ${{ needs.version.outputs.version }}
