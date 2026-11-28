@@ -8,6 +8,9 @@ coverage/
 .env*
 !.env.example
 
+# Credentials file that google-github-actions/auth writes into the workspace.
+gha-creds-*.json
+
 # Lockfile policy: Cargo.lock IS committed. This is a workspace of binaries, not
 # a published library, so a reproducible build beats dependency-range coverage.
 
