@@ -70,6 +70,7 @@ services:
       CHALLENGE_TTL_SECS: ${CHALLENGE_TTL_SECS:-300}
       AUTH_RATE_LIMIT: ${AUTH_RATE_LIMIT:-30}
       AUTH_RATE_WINDOW_SECS: ${AUTH_RATE_WINDOW_SECS:-60}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       AUTH_ENABLED: ${AUTH_ENABLED:-false}
       ENFORCE_AUTH: ${ENFORCE_AUTH:-false}
       IOS_PACKAGE_NAMES: ${IOS_PACKAGE_NAMES:-}
@@ -77,12 +78,14 @@ services:
       ANDROID_PACKAGE_NAMES: ${ANDROID_PACKAGE_NAMES:-}
       ANDROID_SIGNING_DIGEST_PLAYSTORE: ${ANDROID_SIGNING_DIGEST_PLAYSTORE:-}
       ANDROID_SIGNING_DIGEST_WEBSITE: ${ANDROID_SIGNING_DIGEST_WEBSITE:-}
-      # Play Integrity: the self-managed key pair (set both or neither), or the
-      # temporary GOOGLE_CREDENTIALS fallback. Blank = not configured.
+      # Play Integrity: the self-managed key pair (set both or neither), or
+      # Google's decodeIntegrityToken, with GOOGLE_CREDENTIALS or (keyless)
+      # PLAY_INTEGRITY_SERVICE_ACCOUNT. Blank = not configured.
       PLAY_INTEGRITY_MODE: ${PLAY_INTEGRITY_MODE:-strict}
       PLAY_INTEGRITY_DECRYPTION_KEY: ${PLAY_INTEGRITY_DECRYPTION_KEY:-}
       PLAY_INTEGRITY_VERIFICATION_KEY: ${PLAY_INTEGRITY_VERIFICATION_KEY:-}
       GOOGLE_CREDENTIALS: ${GOOGLE_CREDENTIALS:-}
+      PLAY_INTEGRITY_SERVICE_ACCOUNT: ${PLAY_INTEGRITY_SERVICE_ACCOUNT:-}
       # Apple DeviceCheck. Enabled, the team id, key id and key are required.
       # The URL keeps a non-blank default: the config reads a blank one as-is.
       DEVICE_CHECK_IOS_ENABLED: ${DEVICE_CHECK_IOS_ENABLED:-false}
@@ -95,9 +98,16 @@ services:
       WIDEVINE_DEDUP_ENFORCE: ${WIDEVINE_DEDUP_ENFORCE:-false}
       WIDEVINE_DEDUP_HMAC_KEY: ${WIDEVINE_DEDUP_HMAC_KEY:-}
       REGISTRATION_VOUCHERS_ENABLED: ${REGISTRATION_VOUCHERS_ENABLED:-false}
+      # Outbox drain: true answers every new claim with a 503.
+      INTAKE_PAUSED: ${INTAKE_PAUSED:-false}
+      # Open claims one JWT subject may hold at once, across all bases; 0 disables the cap.
+      USERNAME_MAX_OPEN_CLAIMS_PER_SUBJECT: ${USERNAME_MAX_OPEN_CLAIMS_PER_SUBJECT:-3}
       # ANDROID_ATTESTATION_CRL_* are left out on purpose: the built-in
       # defaults are correct and .env.example forbids overriding them outside tests.
       QUEUE_ENABLED: ${QUEUE_ENABLED:-false}
+      # Read-only here: availability and the intake's digit choice read
+      # LiteLabelOwner. Never submits; only the chain-writer does.
+      ASSET_HUB_RPC_URL: ${ASSET_HUB_RPC_URL:-wss://paseo-asset-hub-next-rpc.polkadot.io}
       # The PEOPLE_RPC_URL and ASSET_HUB_RPC_URL
       # defaults both name Paseo Next v2, and that pairing IS the safety property:
       # split across two networks, the writer would claim LiteLabelOwner on one
@@ -176,6 +186,12 @@ services:
       # points at, or the writer claims labels on the wrong chain. Both default
       # to Paseo Next v2; an environment that moves one moves the other.
       ASSET_HUB_RPC_URL: ${ASSET_HUB_RPC_URL:-wss://paseo-asset-hub-next-rpc.polkadot.io}
+      # Settling dotNS pending claims from the signer, which pays each account's
+      # LabelStore deposit. Off unless enabled.
+      DOTNS_SETTLE_ENABLED: ${DOTNS_SETTLE_ENABLED:-false}
+      DOTNS_SETTLE_INTERVAL_SECS: ${DOTNS_SETTLE_INTERVAL_SECS:-60}
+      DOTNS_SETTLE_CLAIM_LIMIT: ${DOTNS_SETTLE_CLAIM_LIMIT:-10}
+      DOTNS_SETTLE_MAX_ACCOUNTS: ${DOTNS_SETTLE_MAX_ACCOUNTS:-5}
       # Must match device-attestation-api's QUEUE_ENABLED: on = QUEUED rows are never
       # drained here (stranded-queue warning only); off = janitor drain.
       QUEUE_ENABLED: ${QUEUE_ENABLED:-false}
@@ -280,6 +296,7 @@ services:
       SPECULATIVE_INDEXING_ENABLED: ${SPECULATIVE_INDEXING_ENABLED:-true}
       SEARCH_RATE_LIMIT: ${SEARCH_RATE_LIMIT:-60}
       SEARCH_RATE_LIMIT_WINDOW_SECS: ${SEARCH_RATE_LIMIT_WINDOW_SECS:-60}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       # Proof-of-compute gate on public search, OFF by default. When enabled the
       # gate is either-or: a valid device-attestation JWT satisfies search just as
       # a solved puzzle does, so the shipping apps (which authenticate search)
@@ -542,6 +559,8 @@ services:
       APNS_TOPIC: ${APNS_TOPIC:-}
       APNS_ENVIRONMENT: ${APNS_ENVIRONMENT:-}
       FCM_SERVICE_ACCOUNT_JSON: ${FCM_SERVICE_ACCOUNT_JSON:-}
+      FCM_PROJECT_ID: ${FCM_PROJECT_ID:-}
+      FCM_SERVICE_ACCOUNT_EMAIL: ${FCM_SERVICE_ACCOUNT_EMAIL:-}
       # Prometheus exporter, scraped on the private metrics network only.
       METRICS_ENABLED: ${METRICS_ENABLED:-true}
       METRICS_ADDR: ${METRICS_ADDR:-0.0.0.0:9090}
