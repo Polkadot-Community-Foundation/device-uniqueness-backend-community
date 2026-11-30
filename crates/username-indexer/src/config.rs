@@ -30,6 +30,8 @@ pub struct Config {
     pub search_rate_limit: u32,
     /// Rate-limit window, in seconds, for the public search route.
     pub search_rate_limit_window_secs: u32,
+    /// `X-Forwarded-For` entries trusted proxies append after the client address.
+    pub trusted_proxy_hops: u8,
     /// Required leading zero bits in a puzzle solution (1–32).
     pub poc_difficulty_bits: u8,
     pub speculative_indexing: bool,
@@ -107,6 +109,9 @@ impl Config {
                 reason: "must be at least 1".to_string(),
             });
         }
+        let trusted_proxy_hops = http_common::config::trusted_proxy_hops(
+            get("TRUSTED_PROXY_HOPS").as_deref().unwrap_or("0"),
+        )?;
 
         let speculative_indexing = parse_bool(&get, "SPECULATIVE_INDEXING_ENABLED", true)?;
 
@@ -152,6 +157,7 @@ impl Config {
             sync_interval_secs,
             search_rate_limit,
             search_rate_limit_window_secs,
+            trusted_proxy_hops,
             speculative_indexing,
             poc_difficulty_bits,
             poc_hmac_secret,
@@ -241,6 +247,7 @@ mod tests {
         assert_eq!(defaults.sync_interval_secs, 30);
         assert_eq!(defaults.search_rate_limit, 60);
         assert_eq!(defaults.search_rate_limit_window_secs, 60);
+        assert_eq!(defaults.trusted_proxy_hops, 0);
         assert_eq!(defaults.poc_difficulty_bits, 16);
         assert_eq!(defaults.poc_hmac_secret, None);
 
@@ -252,6 +259,7 @@ mod tests {
             ("SYNC_INTERVAL_SECS", "5"),
             ("SEARCH_RATE_LIMIT", "10"),
             ("SEARCH_RATE_LIMIT_WINDOW_SECS", "15"),
+            ("TRUSTED_PROXY_HOPS", "1"),
         ])
         .expect("valid overrides");
         assert_eq!(overridden.bind_addr.to_string(), "127.0.0.1:9000");
@@ -259,6 +267,24 @@ mod tests {
         assert_eq!(overridden.sync_interval_secs, 5);
         assert_eq!(overridden.search_rate_limit, 10);
         assert_eq!(overridden.search_rate_limit_window_secs, 15);
+        assert_eq!(overridden.trusted_proxy_hops, 1);
+    }
+
+    #[test]
+    fn rejects_an_out_of_range_trusted_proxy_hops() {
+        let error = config(&[
+            ("INDEXER_DATABASE_URL", "postgres://localhost/read"),
+            ("PEOPLE_RPC_URL", "ws://localhost:9944"),
+            ("TRUSTED_PROXY_HOPS", "9"),
+        ])
+        .expect_err("out of range");
+        assert!(matches!(
+            error,
+            ConfigError::Invalid {
+                key: "TRUSTED_PROXY_HOPS",
+                ..
+            }
+        ));
     }
 
     #[test]

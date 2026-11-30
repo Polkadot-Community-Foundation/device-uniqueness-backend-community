@@ -54,7 +54,7 @@ Twelve crates today (plans may add more independently-deployable service crates)
   emits `cfg(dub_network = "…")` plus `cfg(invite_tickets)` (`testnet`, not `polkadot`). Two values,
   because two People runtimes — `testnet` is paseo-next-v2, `polkadot` is polkadot-test. Gate
   network-specific code on those cfgs; never read `DUB_NETWORK` at runtime.
-- `chain-client` — reconnecting People Chain connection + the chain-writer signing key (`WriterSigner`); product-agnostic transport shared by the services.
+- `chain-client` — reconnecting People Chain connection + the chain signing key (`ChainSigner`: an sr25519 `WriterSigner` from a secret, or a Cloud KMS Ed25519 key version); product-agnostic transport shared by the services.
 - `jwt-verify` — the cross-service auth contract: JWKS parsing, Ed25519 signing and verification, claims. It holds **both** halves, but only `device-attestation` is given `JWT_ED25519_SECRET`, so it is the only process that can construct the issuer; every other service builds a verifier from public key material alone. (The crate name predates the issuer moving in.)
 - `http-common` — shared axum primitives: the one JSON error envelope every service renders (`{error}`, plus a `fields` array of `{field, message}` on per-field validation failures), the JWT extractor, rate limiter, health, middleware stack, and fail-fast env helpers; consumed by invite-tickets. Also holds the two things **every** process installs: the metrics exporter (`metrics::spawn`) and the log subscriber (`telemetry::init`).
 - `device-attestation` — the device attestation service (lib + the `voucher-mint` CLI; roles `device-attestation-api`, `device-attestation-chain-writer`, and the `registration-queue` advancer — with `QUEUE_ENABLED` on, its promotion is the only queue exit: down, claims park as `QUEUED` and the writer raises a stranded-queue warning).
@@ -73,7 +73,7 @@ Each service's boundary, persistence, endpoints, and data-flow invariants are in
   It checks **one** network build (`DUB_NETWORK`, default `testnet`). CI runs it for both, so
   run `DUB_NETWORK=polkadot just check` too when touching anything invite-tickets or
   chain-types.
-- `just test-live-db` (also `just test-live`) — the deterministic Postgres gate: 12 suites / 30 ignored tests against a per-run isolated Compose project. CI runs it after `just check`; run both before declaring done.
+- `just test-live-db` (also `just test-live`) — the deterministic Postgres gate: 12 suites / 34 ignored tests against a per-run isolated Compose project. CI runs it after `just check`; run both before declaring done.
 - `just test-live-chain` — optional Postgres + live People Chain suites; external RPC availability keeps it outside the merge/release gate.
 - `just test-live-providers` — optional credentialed APNs/FCM smokes; runs only the providers configured in the environment and fails if neither is configured.
 - `just coverage-db` — canonical deterministic coverage (offline + Postgres). `just coverage-full` additionally merges the optional live-chain suites.

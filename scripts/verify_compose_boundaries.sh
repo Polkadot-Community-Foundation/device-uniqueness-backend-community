@@ -94,6 +94,7 @@ forbid_key() {
 
 for service in device-attestation-api device-attestation-chain-writer username-indexer; do
   forbid_key "$service" INVITER_SIGNER_SURI
+  forbid_key "$service" INVITER_SIGNER_KMS_KEY
 done
 
 # Request-validation bounds are intake-only. They shape 400s, not extrinsics.
@@ -105,17 +106,19 @@ for key in DOTNS_INTAKE_FRESHNESS_MAX_AGE_SECS DOTNS_MAX_FUTURE_SKEW_SECS; do
   done
 done
 
-# The Asset Hub connection and the attester identity belong to the writer. It is
-# the only process that submits there. The dotNS lane is not optional, so a
-# writer without ASSET_HUB_RPC_URL aborts at boot rather than running half a
-# registration. ATTESTER_ACCOUNT names the authority on
-# both chains and the writer derives proxying from it, so the two must be one
-# value. device-attestation-api needs it too, since it serves GET /api/v1/attester.
-# Nothing else does, and no other service opens an Asset Hub connection.
+# The writer is the only process that submits to Asset Hub. The dotNS lane is
+# not optional, so a writer without ASSET_HUB_RPC_URL aborts at boot rather than
+# running half a registration. device-attestation-api reads LiteLabelOwner for
+# availability and the intake's digit choice, and never submits; it holds no
+# signer. ATTESTER_ACCOUNT names the authority on both chains and the writer
+# derives proxying from it, so the two must be one value. device-attestation-api
+# needs it too, since it serves GET /api/v1/attester. No other service opens an
+# Asset Hub connection.
 require_key device-attestation-chain-writer ASSET_HUB_RPC_URL
+require_key device-attestation-api ASSET_HUB_RPC_URL
 require_key device-attestation-chain-writer ATTESTER_ACCOUNT
 require_key device-attestation-api ATTESTER_ACCOUNT
-for service in device-attestation-api registration-queue username-indexer \
+for service in registration-queue username-indexer \
                invite-tickets-api invite-tickets-pool turn-api \
                notify-relay; do
   forbid_key "$service" ASSET_HUB_RPC_URL
@@ -125,7 +128,7 @@ done
 # device-attestation DB — never signing secrets or JWT material. Its lease is the queue
 # liveness signal, so it needs its cadence knobs.
 for key in JWT_ED25519_SECRET JWT_ED25519_PUBLIC_KEY JWT_JWKS_JSON \
-           CHAIN_WRITER_SIGNER_SURI INVITER_SIGNER_SURI INVITE_INVITER_SIGNER_SURI \
+           CHAIN_WRITER_SIGNER_SURI CHAIN_WRITER_SIGNER_KMS_KEY INVITER_SIGNER_SURI INVITER_SIGNER_KMS_KEY INVITE_INVITER_SIGNER_SURI \
            TURN_API_TOKEN TURN_SECRET; do
   forbid_key registration-queue "$key"
 done
@@ -143,7 +146,7 @@ require_key device-attestation-chain-writer QUEUE_FALLBACK_AFTER_SECS
 # public key admits authenticated callers past the proof-of-compute gate, but the
 # service can never mint a token. The signing secret and every other service's
 # secret stay out.
-for key in JWT_ED25519_SECRET CHAIN_WRITER_SIGNER_SURI INVITER_SIGNER_SURI \
+for key in JWT_ED25519_SECRET CHAIN_WRITER_SIGNER_SURI CHAIN_WRITER_SIGNER_KMS_KEY INVITER_SIGNER_SURI INVITER_SIGNER_KMS_KEY \
            INVITE_INVITER_SIGNER_SURI TURN_API_TOKEN TURN_SECRET; do
   forbid_key username-indexer "$key"
 done
@@ -166,7 +169,7 @@ done
 # service that verifies device attestations. Its allowlist must carry every key
 # (a missing line silently drops the .env value), and no other service gets one.
 for key in PLAY_INTEGRITY_DECRYPTION_KEY PLAY_INTEGRITY_VERIFICATION_KEY GOOGLE_CREDENTIALS \
-           DEVICE_CHECK_PRIVATE_KEY WIDEVINE_DEDUP_HMAC_KEY; do
+           PLAY_INTEGRITY_SERVICE_ACCOUNT DEVICE_CHECK_PRIVATE_KEY WIDEVINE_DEDUP_HMAC_KEY; do
   require_key device-attestation-api "$key"
   for service in device-attestation-chain-writer registration-queue username-indexer \
                  invite-tickets-api invite-tickets-pool turn-api notify-relay; do
@@ -271,7 +274,7 @@ done
 
 # notify-relay is verify-only and holds its own push secrets, but never another
 # service's signing/DB secrets.
-for key in JWT_ED25519_SECRET CHAIN_WRITER_SIGNER_SURI INVITER_SIGNER_SURI \
+for key in JWT_ED25519_SECRET CHAIN_WRITER_SIGNER_SURI CHAIN_WRITER_SIGNER_KMS_KEY INVITER_SIGNER_SURI INVITER_SIGNER_KMS_KEY \
            INVITE_INVITER_SIGNER_SURI TURN_API_TOKEN TURN_SECRET "${DB_URL_KEYS[@]}"; do
   forbid_key notify-relay "$key"
 done
@@ -284,7 +287,7 @@ require_key notify-relay NOTIFY_RATE_LIMIT_WINDOW_SECS
 # scoped to a subshell rather than left in place for whatever is added below.
 (
   rendered="$rendered_gateway"
-  for key in JWT_ED25519_SECRET CHAIN_WRITER_SIGNER_SURI INVITER_SIGNER_SURI \
+  for key in JWT_ED25519_SECRET CHAIN_WRITER_SIGNER_SURI CHAIN_WRITER_SIGNER_KMS_KEY INVITER_SIGNER_SURI INVITER_SIGNER_KMS_KEY \
              INVITE_INVITER_SIGNER_SURI TURN_API_TOKEN TURN_SECRET "${DB_URL_KEYS[@]}" JWT_JWKS_JSON \
              JWT_ED25519_PUBLIC_KEY APNS_PRIVATE_KEY APNS_PRIVATE_KEY_FILE \
              FCM_SERVICE_ACCOUNT_JSON POC_HMAC_SECRET \
@@ -321,7 +324,7 @@ fi
 (
   rendered="$rendered_observability"
   for service in prometheus loki alloy grafana; do
-    for key in JWT_ED25519_SECRET CHAIN_WRITER_SIGNER_SURI INVITER_SIGNER_SURI \
+    for key in JWT_ED25519_SECRET CHAIN_WRITER_SIGNER_SURI CHAIN_WRITER_SIGNER_KMS_KEY INVITER_SIGNER_SURI INVITER_SIGNER_KMS_KEY \
                INVITE_INVITER_SIGNER_SURI TURN_API_TOKEN TURN_SECRET POC_HMAC_SECRET "${DB_URL_KEYS[@]}" \
                APNS_PRIVATE_KEY FCM_SERVICE_ACCOUNT_JSON; do
       forbid_key "$service" "$key"

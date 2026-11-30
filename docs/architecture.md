@@ -46,7 +46,7 @@ create now. See "How the workspace grows" below.
 | Concept | Name | Where it lives |
 |---|---|---|
 | generated People Chain (subxt) typed surface | `chain-types` | crate; consumed by device-attestation, username-indexer, invite-tickets |
-| chain connection / RPC transport + writer signing key | `chain-client` | crate (reconnecting connect + `WriterSigner` + `proxy_target`) |
+| chain connection / RPC transport + writer signing key | `chain-client` | crate (reconnecting connect + `ChainSigner`: an sr25519 secret or a Cloud KMS Ed25519 key version + `proxy_target`) |
 | Postgres connection + bootstrap | `postgres` | still a module inside device-attestation / username-indexer |
 | config loading + fail-fast validation | `config` | still a module per service |
 | telemetry (logs / metrics / tracing) | `telemetry` | `http-common` (`telemetry::init` installs the log subscriber, `metrics::spawn` the Prometheus exporter); every process calls both. Logs go to stdout only — labelling, shipping, storage, and retention belong to the host's monitoring project, not to a service |
@@ -59,7 +59,7 @@ create now. See "How the workspace grows" below.
 |---|---|---|
 | `device-attestation` | Device **attestation** + auth handshake + **sole JWT issuer** + username **write** path + **eligibility/queue** + reservation **outbox**. | `device-attestation-api` (N replicas) + `device-attestation-chain-writer` (single-instance outbox→chain worker) + `registration-queue` (single-instance queue advancer; with `QUEUE_ENABLED` on its promotion is the only queue exit — down, claims park as `QUEUED` behind the free lane's throttle and the writer raises the stranded-queue warning) |
 | `username-indexer` | Username **indexer + public reads** (finalized state, plus the unfinalized window indexed speculatively on top of it): prefix search (`GET /api/v1/usernames/search`, paginated, per-IP rate limited) plus the optional proof-of-compute gate and its `POST /api/v1/poc/issue` puzzle issuance. The single-username lookup (`GET /api/v1/usernames/{username}`) is retired in favour of `search` and serves the JSON 404, like the removed list endpoint. Read-only projection; can be down without affecting registration. | `username-indexer` (+ own Postgres) |
-| `notifications` | Thin `/api/v1/notify` relay. Verify-only Ed25519 JWT, stateless, DB-free, per-subject rate limited. No `depends_on`. iOS APNs (token auth, HTTP/2) + Android FCM (v1, OAuth2) providers, each optional. `APNS_ENVIRONMENT` picks the APNs host tried first; a `BadDeviceToken` rejection is retried once against the sibling host, so one relay serves both production and sandbox device tokens. | `notify-relay` |
+| `notifications` | Thin `/api/v1/notify` relay. Verify-only Ed25519 JWT, stateless, DB-free, per-subject rate limited. No `depends_on`. iOS APNs (token auth, HTTP/2) + Android FCM (v1, OAuth2) providers, each optional. FCM takes its access token from exactly one source: a service-account key (`FCM_SERVICE_ACCOUNT_JSON`) or, with `FCM_PROJECT_ID` alone, the workload's own identity from the metadata server (optionally pinned to one account with `FCM_SERVICE_ACCOUNT_EMAIL`), so on GKE `notify-relay` holds no Google key. `APNS_ENVIRONMENT` picks the APNs host tried first; a `BadDeviceToken` rejection is retried once against the sibling host, so one relay serves both production and sandbox device tokens. | `notify-relay` |
 | `turn` | Stateless TURN credential issuer over a selectable provider (`TURN_PROVIDER`), which is the one axis on which this service's behaviour genuinely differs. **`cloudflare`** (default): Cloudflare Realtime TURN mints both halves and returns the ICE server list with them, so there is no shared secret and nothing computed locally; one credential is fetched per request, the last good response is cached and served if Cloudflare is unreachable, after three consecutive failures the client serves that cache directly for 30s rather than making every caller wait out a timeout, and with nothing cached issuance is a 503. The cache covers *transient* failure only: a 4xx that is not 408 or 429 is Cloudflare saying this request will never succeed as configured — a revoked, wrong or mis-scoped token — so it is a 503 on the first request rather than a stale credential served to everyone at `warn` until the cache runs out and the breaker stops making the calls that would surface it. A cached credential is served only while a floor of its life remains, and that floor is derived from `TURN_TTL_SECS` (a minute, but never more than a quarter of the TTL) so a short TTL narrows the window rather than silently emptying the cache. **`coturn`**: a relay the operator runs in `--use-auth-secret` mode, where this service computes the credential itself (username = expiry:id, password = HMAC over the username under the relay-shared secret) and echoes the configured `ICE_SERVERS`, which is required on this provider and must name at least one relay — nothing upstream supplies it here, so an empty list would mint credentials with nothing to use them against; it reaches no network, so it cannot be unavailable and never returns that 503. Only the selected provider's configuration is read, so a deployment holds one provider's secret and not the other's, and a `TURN_SECRET` present while the provider is `cloudflare` is refused at boot rather than ignored — an existing relay deployment cannot silently land on the wrong provider. Two authorization paths: JWT-gated `POST /api/v1/turn/issue`, and — behind `TURN_PROOF_ENABLED` — proof-authorized `POST /api/v1/turn/issue-with-proof`, where a device proven under devicehood or a person redeems a ring-VRF membership proof instead of presenting a JWT. Redemption is a single request with no challenge round trip: the client supplies a timestamp, the server derives the proved message itself as `blake2b256(label ‖ timestamp)` and accepts it only inside a bounded clock skew, so nothing about the request is minted or stored. There is deliberately no client-chosen nonce and no genesis in the digest: the product builds this message and only needs a clock; chain identity is the ring root the server verifies against. Ring-VRF proofs are deterministic, so a person's proof for one second is one fixed value. The request repeats the collection id from TrUAPI's `ringLocation`; the server accepts only the canonical `pop:polkadot.network/people-lite` and `pop:polkadot.network/people` ids, selects that collection's independently refreshed root cache, and never falls through to the other. Required `ringIndex` and `ringRevision` name the single server-held root verification runs against, so every request costs at most one ring verification and a pair the server no longer holds is refused before admission. Proof bytes are the host's raw ring-VRF signature, with no SCALE length prefix. Each request names the `productId` it proves for, and the server verifies under the context it derives itself for that product (`blake2b256("product/" ‖ productId ‖ "/" ‖ indexBytes(suffix))`, the derivation the hosts use); an unlisted product is refused before verification. One context per product rather than one shared context is what keeps hosts from prompting the user — they prompt only when the proof context is not the calling product's own — at the cost of a per-person budget that is also per product. Requests never read the chain, verification concurrency defaults to available CPUs minus one (floor one), up to 64 saturated requests wait 50ms before returning 503, and a dead RPC never blocks boot or `/turn/issue`. The contextual alias recovered from a proof remains private under both providers, by different means. On `cloudflare` it ends at the throttle: it is an in-memory rate-limit key and nothing else, because Cloudflare mints the username and no part of the response is derived from the prover. On `coturn` there is no external minter, so the alias is additionally an input to a domain-separated, `TURN_SECRET`-keyed HMAC yielding one opaque 16-byte credential id per person and product — recoverable by nobody without the secret, and 16 bytes rather than the JWT route's 8 random ones so the two routes' credentials are indistinguishable by shape. Neither provider puts the alias itself in a response, a log, or a metric. The response reports the life remaining on the credential: the configured `TURN_TTL_SECS` on `coturn`, which mints to order, and on `cloudflare` the TTL Cloudflare granted except when a cached credential is served during an outage, when it is whatever that one has left. Serving cache is the one window in which callers share a username; it is logged at `warn` on every request for that reason. Both routes admit against their rate limit before issuing, and hand the slot back if issuance then fails upstream: an outage is not the caller's doing, and on the proof route the budget is per person and per product while a ring-VRF proof for a given second is one fixed value, so charging a 503 to it would lock a person out of a route that gave them nothing. `/turn/issue-with-proof` is the browser-callable route: `OPTIONS` answers the preflight (echoing the requested headers) and every response the route produces carries `access-control-allow-origin: *`. It is not origin-authorized — the proof is the authorization — so the wildcard gives a browser only what a non-browser client already had. `/turn/issue` carries no CORS headers; it is a JWT route called by the apps. No DB; N replicas need no coordination for credentials (rate limits, credential caches and root caches remain per replica, so on `cloudflare` each fetches its own credentials and rides out an outage independently, and on `coturn` each computes from the same shared secret). Each environment runs its own process because one process pins exactly one People Chain RPC and genesis for its root cache. | `turn-api` |
 | `invite-tickets` | JWT-gated `POST /api/v1/invitation-ticket/claim` — synchronous invitation-credential claims from a pre-staged, on-chain-registered sr25519 keypair pool (its own Postgres). This is the route the shipping apps call for Game / ProofOfInk DIM claims. | `invite-tickets-api` (N replicas, DB-only, no signing secret) + `invite-tickets-pool` (single-instance keypair generator + on-chain registrar) |
 | `gateway` (edge) | Public-URL routing via **Caddy**, one site block per environment. The route table is the committed `gateway/Caddyfile`: the `(routes)` snippet is imported once per environment with that environment's upstreams — username GET reads + `/api/v1/poc*` → its `username-indexer`, invitation tickets → its `invite-tickets-api`, TURN → its chain-pinned `turn-api`, notify → the shared `notify-relay`, everything else (attestation-owned writes/availability/root preflight, JWKS, health) → its `device-attestation-api`. Upstreams are container aliases suffixed with `ENV_ID` (`device-attestation-api-paseo-next-v2`), resolved over the shared external `dub-edge` network; an environment that does not run a service points that route at its own `device-attestation-api` so it 404s. Only notify is shared and verifies every environment's tokens from a merged JWKS. This is the **only** container publishing host ports (80/443, plus 443/udp); holds no secrets (both enforced by the compose boundary script). | `caddy` in its own compose project (`-p edge`) |
@@ -87,7 +87,8 @@ The vocabulary above is **not** "make 11 folders." Folders appear incrementally:
 ## Classification quick-reference
 
 - **attestation** → inside `device-attestation` (NOT a service, NOT a shared lib).
-- **availability** → `device-attestation` (People Chain plus durable reservation-outbox read).
+- **availability** → `device-attestation` (Asset Hub `LiteLabelOwner`, People Chain while its
+  runtime keeps usernames, plus durable reservation-outbox read).
 - **username write** → `device-attestation`.
 - **username read/search** → `username-indexer` — true carve-out.
 - **proof of compute** → `username-indexer` (the gate protects its public read; issuance lives with it).
@@ -236,9 +237,69 @@ Operational invariants an agent must respect when touching the code.
   anything that races the check costs one fee rather than `CHAIN_WRITER_MAX_ATTEMPTS`.
 - **Availability answers for the whole claim, not just the discriminators.** `EXHAUSTED` means
   nothing claimable under this base — no free discriminator (the offered pool is `01..=99`; `00` is
-  never allocated), **or** a reservation leg that would reject the claim. Both the bare-name owner
-  and the queue length are read in the same batched `state_queryStorageAt` as the 100 discriminator
-  keys, so they cost no extra round trip and cannot disagree about their block.
+  never allocated), **or** a reservation leg that would reject the claim. On People, the bare-name
+  owner and the queue length are read in the same batched `state_queryStorageAt` as the 100
+  discriminator keys, so they cost no extra round trip and cannot disagree about their block. The
+  dotNS reads (below) are separate dry runs on Asset Hub, so they are not part of that batch and
+  can answer at a different block than the People reads; a name that changes between the two is
+  caught on chain, as any race with the check is.
+- **Asset Hub holds every lite label; People holds them only until the username removal.** Taken discriminators
+  are the union of Asset Hub's `DotnsGateway::LiteLabelOwner` (only the gateway issues lite
+  labels, so it has all of them), the outbox, and, while the People runtime's `attest` still takes
+  a username, `Resources::UsernameOwnerOf`, which also holds names registered before the dotNS
+  lane existed. Which People reads run is decided from the `attest` shape at the block the
+  request reads, as for the payload version. `device-attestation-api` reads Asset Hub through a
+  read-only client and never submits there.
+- **A failed claim gives its discriminator back.** The outbox's share of the taken set is every
+  row that can still land, plus `FAILED_TERMINAL` rows for `FAILED_DISCRIMINATOR_HOLD` (30 min)
+  after they failed. Usernames are unique only among rows that are not `FAILED_TERMINAL` (a partial
+  unique index), so a failed claim can neither exhaust a base nor block its own name for good.
+  The hold is what makes the release safe. Every People transaction the writer signs is mortal
+  for `PEOPLE_TX_MORTALITY_BLOCKS` (64), counted from the finalized block, or from the best block
+  while finality lags more than half the window behind it (the node checks mortality against its
+  best block, so a stall would otherwise leave every transaction dead on arrival). Either way a
+  transaction cannot land more than 64 blocks past the head the writer saw, and the hold covers
+  that window twice over at a 12 s block time, so a transaction still in flight for a failed row is dead before its name is offered
+  again. If it lands anyway, the chain read above reports the name as taken, and the chain enforces
+  uniqueness regardless. Failed rows are kept for their `last_error`, not deleted.
+- **A claimant holds a bounded number of open claims.** Releasing failed rows makes squatting by
+  failure temporary, but someone can still keep a base full by cycling claims that are meant to
+  fail. Intake therefore refuses a claim with `409` when its JWT subject (`account_id`, the
+  abuse-control key, below) already holds `USERNAME_MAX_OPEN_CLAIMS_PER_SUBJECT` (default 3) open
+  claims, on any base: rows that are not `ASSIGNED` and still hold a discriminator, i.e. `QUEUED`,
+  `RESERVED`, `SUBMITTING`, `RETRY_AFTER`, and `FAILED_TERMINAL` within
+  `FAILED_DISCRIMINATOR_HOLD`. Counting recent failures is what bounds the attack: if a failure
+  freed its slot at once, each slot could be cycled every minute while every failure kept its
+  discriminator for 30. The count shares its predicate with the taken-set read, so the two cannot
+  drift. The cap is per claimant rather than per base on purpose: a per-base cap is itself
+  something an attacker can fill, locking everyone else out of a name with a handful of claims.
+  Per subject, a claimant can only use up its own allowance. The cost is that the bound on one base
+  is only as strong as subjects are expensive: exhausting a base's 100 discriminators takes
+  roughly 100 / cap subjects. With platform attestation enforced each subject is a real device;
+  in M0 mode (`AUTH_ENABLED=false`) subjects are free, and the per-subject rate limit and the
+  writer's signature gates are what remain. The count and the insert run in one transaction under
+  a per-subject advisory lock (`outbox::insert_capped`), so concurrent claims cannot both pass at
+  the last slot, and claims by different subjects never wait on each other (a hard-mode iOS claim
+  holds the lock across its DeviceCheck call, and only that subject's other claims wait on it).
+  Voucher claims skip the cap: vouchers are minted by the operator and single-use, so they cannot
+  drive a cycling attack.
+- **The reservation leg is checked on the dotNS contracts too.** The gateway forwards a claim's
+  `reserved_base_label` to `DotnsPopController`, which reverts, device name and all, when the
+  name exists on `DotnsRegistrar`, holds a live grant on the name whitelist, or its reservation
+  queue holds `MAX_RESERVATION_QUEUE` entries. Intake and availability make those reads first, as
+  `ReviveApi_call` dry runs, and treat any of them like People's own reservation check: a `409`
+  on the reserved name, `EXHAUSTED` on the base. This is the only reservation check left once the
+  People runtime keeps no usernames. The contracts are resolved once per process from
+  `DotnsGateway::DispatcherAddress` (through `TARGET()` where that is a `RootGatewayDispatcher`),
+  then the controller's `protocolRegistry()`, so no contract address is configured. The
+  whitelist is the exception: like the controller, every check reads it from the registry's
+  `nameWhitelist` key, so one configured later counts without a restart. Unset means no grants,
+  and a whitelist without `granteeOfNode` (dotNS before v2.0.0, whose controller does not consult
+  it) reads as no grant.
+  *Trade-off:* the queue length counts expired slots still in the live window. The controller
+  clears up to four of them before it checks, so a queue read as full can occasionally still take
+  a claim, and intake refuses it anyway. A governance change to the dispatcher address is picked
+  up on restart.
   *Trade-off:* `base.NN` is genuinely claimable by a caller that sends no `dotns.reservedUsername`,
   and reporting `EXHAUSTED` withholds it. That costs nothing in practice: every client reserves
   unconditionally and no client is planned that can register without the reservation leg, so the
@@ -249,7 +310,10 @@ Operational invariants an agent must respect when touching the code.
   registrations cost one finalization rather than N. `force_batch`, never `batch_all`: one poison row
   must not block its batch. Each row's fate comes from its own `Utility.ItemCompleted` / `ItemFailed`
   **positionally**, and only when the item count matches the calls submitted — otherwise the
-  positional mapping is discarded entirely and a batched `UsernameOwnerOf` read decides. A single-row
+  positional mapping is discarded entirely and a batched "already landed" read decides:
+  `UsernameOwnerOf` by name, or, on a People runtime whose `attest` takes no username, presence of
+  the candidate's `Resources::Consumers` record (read dynamically, since that upgrade changes the
+  record's type). A single-row
   set skips the wrapper and submits a bare `attest`. `ASSIGNED` is never inferred from an extrinsic
   succeeding, and never from `ProxyExecuted` being `Ok` around a `force_batch` (it is `Ok` even when
   every item failed).
@@ -310,18 +374,35 @@ Operational invariants an agent must respect when touching the code.
 - **Registration is authorized by `candidateSignature`, not the JWT subject.** `POST
   /api/v1/usernames` verifies the beneficiary's sr25519 signature over `pop:people-lite:register
   using || candidatePubkey || ringVrfKey` (the message the chain reconstructs for `PeopleLite.attest`;
-  Substrate signing context) before enqueuing. The JWT authenticates only the device/session — a
+  Substrate signing context) before enqueuing. It then verifies `consumerRegistrationSignature`,
+  by the same key in the same form, over the consumer registration payload for the declared
+  format, with `ATTESTER_ACCOUNT` as the runtime's `verifier`; the writer's gate repeats both
+  checks per pass. The runtime rejects either only after the signer has paid the fee, so a claim
+  that can never land is refused before it takes a discriminator. `proofOfOwnership` (a ring VRF
+  signature) is still checked for shape only. The JWT authenticates only the device/session — a
   separate per-install auth wallet — so `candidateAccountId` is deliberately **not** required to
   equal the JWT subject. Stored `account_id` (JWT subject) is the abuse-control/rate-limit key;
   `candidate_account_id` is the on-chain beneficiary the writer submits for.
 - **A claim declares the format its signatures cover.** A signature is not introspectable, so
-  `payloadVersion` names the signed-payload format; omitted means `1`, the only format so far (the
-  `candidateSignature` message above). Intake refuses a version it does not support with a `400` on
-  that field — before verifying, so a client on a newer format is told so rather than told its
-  signature is invalid — and before a row exists. The row stores it (`payload_version`), and the
-  writer logs it on retries and terminal failures, so a chain signature rejection is attributable to
-  the format the client declared. Supporting a new format is a new `PayloadVersion` variant, which the
-  candidate verifier matches exhaustively.
+  `payloadVersion` names the signed-payload format; omitted means `1`. The two formats differ in what
+  `consumerRegistrationSignature` covers: `1` includes the username base and reserved name, `2`
+  covers `(account, verifier, identifierKey)` only, for a People runtime whose `attest` no longer
+  takes usernames. The `candidateSignature` message above is the same in both. Intake refuses a version it does not
+  support with a `400` on that field — before verifying, so a client on a newer format is told so
+  rather than told its signature is invalid — and before a row exists. The row stores it
+  (`payload_version`), and the writer logs it on retries and terminal failures, so a chain signature
+  rejection is attributable to the format the client declared. Supporting a new format is a new
+  `PayloadVersion` variant, which the candidate verifier matches exhaustively.
+- **The People runtime's `attest` shape decides the accepted format.** `PeopleLite.attest`'s consumer
+  registration either carries `username` and `reserved_username` (format `1`) or does not (format
+  `2`). The backend reads which from the live runtime metadata, never from the vendored copy, the
+  same way it reads the signing context, so one release spans the runtime upgrade and runs against a
+  network that has not taken it. Boot refuses a runtime whose `attest` is neither shape. Intake takes
+  only the format the runtime accepts at that block. The writer re-reads the shape every pass and
+  builds `attest` from the row's format, which its gate has matched to the shape: a row in the
+  older format fails terminally (only the client can re-sign the consumer payload), and a row in a
+  format the runtime does not take yet is deferred without spending an attempt. So format-`1` rows
+  still in the outbox when the upgrade is enacted are lost to the People lane; drain first.
 - **`device-attestation-chain-writer` is single-instance by design** — a nonce lane is **(signing account,
   chain)**, and one process holds one lane per chain. The `writer_lease` table is a best-effort
   deploy-overlap guard only; the chain nonce + outbox reconciliation is the real serializer.
@@ -363,8 +444,15 @@ Operational invariants an agent must respect when touching the code.
   budget exists to stop a bad row retrying forever; a funding gap is not a bad row, and burning
   eight attempts in three minutes against a three-day signature would discard a claim only the
   client can re-sign. The mirror of that rule is the other direction: a rejection that cannot come
-  out differently for the same call (`DETERMINISTIC_REJECTIONS`) is terminal on the *first* pass
-  rather than paying its fee eight times over.
+  out differently for the same call is terminal on the *first* pass rather than paying its fee
+  eight times over. That covers **every dispatch error from the registration pallets**
+  (`PeopleLite::*`, `Resources::*`), including ones a later runtime adds, because those pallets
+  have judged this row's own payload. The exceptions are in `NOT_THE_ROWS_FAULT`: errors about the
+  attester or the network (`NoAttestationAllowance`, `PaidRegistrationLimitReached`,
+  `TooManyLitePeople`, `LitePeopleCollectionNotCreated`). Every row would get those, so they *park*
+  like an unfunded signer: spending attempts on them would fail the whole outbox within minutes.
+  Dispatch errors from any other pallet (`Proxy::*`, `BadOrigin`) and transport or pool errors
+  keep the retry budget, none of which say anything about the row.
 - **A dotNS problem parks the dotNS lane; it never stops the writer.** Only one dotNS condition is
   a startup abort: a missing `ASSET_HUB_RPC_URL`, a config error knowable
   before any row is claimed. Everything else is runtime. Asset Hub is connected lazily on the
@@ -374,6 +462,23 @@ Operational invariants an agent must respect when touching the code.
   currently expose the supported `signed_at` shape, but a runtime upgrade can change it at any
   time, so it is asserted per connect and parks the lane rather than the writer.
   `dub_dotns_lane_connected` is the signal.
+- **The writer can settle dotNS pending claims, and runs that inside the dotNS lane.** The gateway
+  mints from a Root origin, which pallet-revive does not let deploy a contract, so a name whose
+  owner has no `LabelStore` stays a pending claim on `DotnsPopController` until a signed origin
+  calls `settlePendingClaims`. That call is permissionless and its signer pays the fee and the
+  store's deposit; device-name holders have no Asset Hub funds, so the writer's signer is the only party
+  placed to make it. It signs from the same account as `reserve_name`, so it shares that lane's
+  nonce and runs between the lane's passes, never beside them. Each step walks one page of the
+  controller's own enumeration of accounts with pending claims (`pendingClaimUsers`), so it needs no
+  bookkeeping of its own and also covers names other backends minted; it dry-runs each settlement
+  and submits only those that would go through, as one `Utility.force_batch` of `Revive.call`s
+  bounded by half a normal extrinsic's weight and by the signer's free balance above
+  `ATTESTER_SIGNER_BALANCE_FLOOR_PLANCK`: `reserve_name` pays its fee up front from the same
+  balance, so settlement never spends it below what reservations need. The calls are the signer's own, never proxied: the
+  attester authority is not who pays. *Trade-off:* settling every listed account spends the
+  operator's funds on names other backends minted, so it is off unless `DOTNS_SETTLE_ENABLED` is
+  set. Nothing in DUB reads the settled label, and `DeviceNameIssued` is emitted at mint on both
+  paths, so an indexer built on it does not depend on settlement.
 - **Signing:** one canonical `ATTESTER_ACCOUNT` (SS58) names the attester authority, and **proxying
   is derived, not configured**: the writer signs `PeopleLite.attest` directly when that account is
   its own signer, and wraps it in `Proxy.proxy(real = authority, …)` otherwise. A proxied call's
@@ -410,7 +515,8 @@ Operational invariants an agent must respect when touching the code.
   vendoring a second, faster-churning metadata blob.
 - **HTTP** (`device-attestation::http`): router in `http.rs` wrapped in a tower-http stack
   (request-id → trace → 30s timeout) with graceful shutdown. Health at `/livez`, `/readyz` (gates on
-  a live Postgres `SELECT 1`), `/healthcheck`; JWKS at `/.well-known/jwks.json`. `AppState` carries
+  a live Postgres `SELECT 1`, the People Chain RPC and the Asset Hub RPC),
+  `/healthcheck`; JWKS at `/.well-known/jwks.json`. `AppState` carries
   the Postgres pool, `ChainClient`, `Jwt` and `Config`, plus the rate limiter, the attestation CRL
   cache and the optional DeviceCheck / Play Integrity clients. `username-indexer` uses the same tower-http
   stack, but its `/readyz` also reports index freshness and it never publishes JWKS — it holds

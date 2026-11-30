@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
 # One build, one binary, ONE image.
 #
@@ -20,14 +20,14 @@
 # Migrations are embedded at compile time (sqlx::migrate!), so the build needs
 # the source tree but not a live database.
 
-FROM rust:1.95-bookworm AS builder
+FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS builder
 # The People runtime this image targets: testnet or polkadot.
 ARG DUB_NETWORK=testnet
 WORKDIR /app
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/target \
-    cargo build --release -p dub \
+    cargo build --locked --release -p dub \
     && mkdir -p /out \
     && cp target/release/dub /out/
 
@@ -49,7 +49,7 @@ COPY --from=builder /out/ /
 # was carrying curl for six of the ten stages — so the workers did not gain a
 # network client when the images merged. Kubernetes uses httpGet probes and
 # needs nothing in the image either way.
-FROM debian:bookworm-slim AS dub
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS dub
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*

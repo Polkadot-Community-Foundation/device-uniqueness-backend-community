@@ -14,6 +14,10 @@ pub struct Config {
     /// Time-To-Idle expiration
     /// Default: 60 mins
     pub(super) tti_secs: u64,
+    /// `X-Forwarded-For` entries that trusted proxies append to the right of the
+    /// client address. 0 keys on the rightmost entry.
+    /// Default: 0
+    pub(super) trusted_proxy_hops: u8,
 }
 
 impl Default for Config {
@@ -23,6 +27,7 @@ impl Default for Config {
             max_burst: 30,
             entry_limit: 8192,
             tti_secs: 60 * 60,
+            trusted_proxy_hops: 0,
         }
     }
 }
@@ -45,6 +50,11 @@ impl Config {
 
     pub fn set_tti_secs(mut self, tti_secs: u64) -> Self {
         self.tti_secs = tti_secs;
+        self
+    }
+
+    pub fn set_trusted_proxy_hops(mut self, trusted_proxy_hops: u8) -> Self {
+        self.trusted_proxy_hops = trusted_proxy_hops;
         self
     }
 }

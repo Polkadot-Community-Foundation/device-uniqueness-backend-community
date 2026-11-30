@@ -20,12 +20,12 @@ if [ "$mode" = "providers" ]; then
     "${cargo_cmd[@]}" -p notifications --test apns_live -- --ignored --nocapture
     ran_provider=true
   fi
-  if [ -n "${FCM_SERVICE_ACCOUNT_JSON:-}" ]; then
+  if [ -n "${FCM_SERVICE_ACCOUNT_JSON:-}" ] || [ -n "${FCM_PROJECT_ID:-}" ]; then
     "${cargo_cmd[@]}" -p notifications --test fcm_live -- --ignored --nocapture
     ran_provider=true
   fi
   if [ "$ran_provider" = false ]; then
-    echo "configure APNS_PRIVATE_KEY/APNS_PRIVATE_KEY_FILE or FCM_SERVICE_ACCOUNT_JSON" >&2
+    echo "configure APNS_PRIVATE_KEY/APNS_PRIVATE_KEY_FILE, FCM_SERVICE_ACCOUNT_JSON or FCM_PROJECT_ID" >&2
     exit 2
   fi
   exit 0
@@ -96,7 +96,7 @@ if [ "$mode" = "chain" ]; then
   exit 0
 fi
 
-# Deterministic database-only gate: 12 suites / 30 ignored tests. Keep this
+# Deterministic database-only gate: 12 suites / 34 ignored tests. Keep this
 # list here so local tests, CI, and coverage all execute the same catalog.
 for suite in allocation_live auth_live outbox_live dotns_live queue_live voucher_live; do
   DEVICE_ATTESTATION_TEST_DATABASE_URL="$device_attestation_url" \

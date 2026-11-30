@@ -7,7 +7,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::PgPool;
 use subxt::utils::AccountId32;
 
-use chain_client::WriterSigner;
+use chain_client::{ChainSigner, SignerSource, SignerSourceError};
 
 use super::{lease, outbox::Guard, people::PeopleChain};
 use crate::config::ConfigError;
@@ -22,6 +22,7 @@ mod link;
 mod observe;
 mod passes;
 mod people;
+mod settle;
 mod supervise;
 mod tx;
 
@@ -33,6 +34,7 @@ use link::{DotnsLink, PeopleLink};
 use observe::{record_writer_info, zero_init_submit_outcomes};
 use passes::Passes;
 use people::People;
+use settle::{SettleConfig, Settler};
 use supervise::{drive, every, hold_lease, sleep_or_wake, supervise, until_lease_lost};
 
 /// The claim size the People lane uses when `CHAIN_WRITER_BATCH_SIZE` is unset
@@ -43,17 +45,30 @@ const DEFAULT_BATCH_SIZE: u16 = 25;
 /// Deliberately small.
 const DEFAULT_DOTNS_BATCH_SIZE: u16 = 3;
 
+/// How many blocks a People registration transaction stays valid after the
+/// block it is dated from (see `people::birth_block`): the finalized block, or
+/// the best one while finality lags.
+///
+/// Mortality is what puts a bound on a failed row: once this many blocks have
+/// passed, nothing the writer signed for it can still land, so
+/// [`outbox::FAILED_DISCRIMINATOR_HOLD`](super::outbox::FAILED_DISCRIMINATOR_HOLD)
+/// can safely release its discriminator. An immortal transaction would stay
+/// valid until its nonce was spent, with no such bound.
+pub const PEOPLE_TX_MORTALITY_BLOCKS: u64 = 64;
+
 /// Chain-writer configuration, loaded from the environment.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WriterConfig {
     /// password, so it is a secret.
     pub database_url: SecretString,
     pub people_rpc_url: String,
-    /// SURI of the hot signing key (the proxy key, or the primary in dev).
-    pub signer_suri: SecretString,
+    /// The hot signing key (the proxy key, or the primary in dev): a secret
+    /// URI (`CHAIN_WRITER_SIGNER_SURI`) or a Cloud KMS Ed25519 key version
+    /// (`CHAIN_WRITER_SIGNER_KMS_KEY`), exactly one of them.
+    pub signer: SignerSource,
     /// Attester authority (`ATTESTER_ACCOUNT`), the account device-attestation-api also
     /// publishes. Proxying is derived from it — see
-    /// [`WriterSigner::proxy_for`].
+    /// [`ChainSigner::proxy_for`].
     pub attester: [u8; 32],
     pub holder_id: String,
     /// Lease row name (all writers of one account share it).
@@ -106,6 +121,10 @@ pub struct WriterConfig {
     pub signer_balance_floor_planck: u128,
     /// Asset Hub RPC endpoint. Required.
     pub asset_hub_rpc_url: String,
+    /// Settling dotNS pending claims from the signer. Off unless
+    /// `DOTNS_SETTLE_ENABLED` is set: the signer pays every settled account's
+    /// `LabelStore` deposit.
+    settle: SettleConfig,
 }
 
 impl WriterConfig {
@@ -113,7 +132,15 @@ impl WriterConfig {
         let database_url = http_common::config::required_var("DEVICE_ATTESTATION_DATABASE_URL")?;
         let people_rpc_url = std::env::var("PEOPLE_RPC_URL")
             .unwrap_or_else(|_| "wss://paseo-people-next-system-rpc.polkadot.io".to_string());
-        let signer_suri = http_common::config::required_var("CHAIN_WRITER_SIGNER_SURI")?;
+        let signer =
+            SignerSource::from_env("CHAIN_WRITER_SIGNER_SURI", "CHAIN_WRITER_SIGNER_KMS_KEY")
+                .map_err(|error| match error {
+                    SignerSourceError::Missing { secret, .. } => ConfigError::Missing(secret),
+                    other => ConfigError::Invalid {
+                        key: "CHAIN_WRITER_SIGNER_KMS_KEY",
+                        reason: other.to_string(),
+                    },
+                })?;
         let attester = crate::config::attester_account_from_env()?;
         let holder_id = match std::env::var("CHAIN_WRITER_HOLDER_ID") {
             Ok(value) if !value.trim().is_empty() => value,
@@ -127,7 +154,7 @@ impl WriterConfig {
         Ok(Self {
             database_url: SecretString::from(database_url),
             people_rpc_url,
-            signer_suri: SecretString::from(signer_suri),
+            signer,
             attester,
             holder_id,
             lease_name: std::env::var("CHAIN_WRITER_LEASE_NAME")
@@ -152,6 +179,12 @@ impl WriterConfig {
                 10_000_000_000,
             )?),
             asset_hub_rpc_url: http_common::config::required_var("ASSET_HUB_RPC_URL")?,
+            settle: SettleConfig {
+                enabled: crate::config::env_bool("DOTNS_SETTLE_ENABLED", false)?,
+                interval: Duration::from_secs(strict("DOTNS_SETTLE_INTERVAL_SECS", 60)?),
+                claim_limit: strict("DOTNS_SETTLE_CLAIM_LIMIT", 10)?,
+                max_accounts: strict("DOTNS_SETTLE_MAX_ACCOUNTS", 5)?,
+            },
         })
     }
 }
@@ -165,7 +198,7 @@ pub async fn run(config: WriterConfig) -> Result<(), WriterError> {
     );
     let pool = crate::db::connect(config.database_url.expose_secret()).await?;
     let chain = PeopleChain::connect(&config.people_rpc_url).await?;
-    let signer = WriterSigner::from_secret(config.signer_suri.expose_secret())?;
+    let signer = ChainSigner::from_source(&config.signer).await?;
     let signer_account = AccountId32(signer.public_bytes());
     let proxy_for = signer
         .proxy_for(AccountId32(config.attester))
@@ -173,10 +206,16 @@ pub async fn run(config: WriterConfig) -> Result<(), WriterError> {
 
     tracing::info!(
         asset_hub_rpc = %config.asset_hub_rpc_url,
+        settle = config.settle.enabled,
         "dotns lane connects on the first pass"
     );
+    // The signer's account is what the attester's proxy must be registered
+    // for; a new KMS key version is a new account.
     tracing::info!(
         signer = %hex_account(&signer_account.0),
+        signer_ss58 = %signer_account,
+        signer_key = signer.label(),
+        kms_key_version = signer.kms_key_version().unwrap_or("-"),
         attester = %hex_account(&config.attester),
         mode = if proxy_for.is_some() { "proxy" } else { "direct" },
         "device-attestation-chain-writer connected"
@@ -196,6 +235,7 @@ pub async fn run(config: WriterConfig) -> Result<(), WriterError> {
     let asset_hub_rpc = config.asset_hub_rpc_url.clone();
     let dotns_link = DotnsLink::new(asset_hub_rpc, config_attester);
     let passes = Passes::new(&config, dotns_link.subscribe());
+    let settler = Settler::new(config.settle, config.signer_balance_floor_planck);
     let mut writer = Writer {
         pool,
         chain,
@@ -203,9 +243,10 @@ pub async fn run(config: WriterConfig) -> Result<(), WriterError> {
         signer_account,
         proxy_for,
         config,
-        people: Drain::new(batch_max, PeopleLink(chain_for_lane)),
+        people: Drain::new(batch_max, PeopleLink(chain_for_lane, config_attester)),
         dotns: Drain::new(dotns_batch_max, dotns_link),
         passes,
+        settler,
     };
     writer.run_forever().await
 }
@@ -213,7 +254,7 @@ pub async fn run(config: WriterConfig) -> Result<(), WriterError> {
 struct Writer {
     pool: PgPool,
     chain: PeopleChain,
-    signer: WriterSigner,
+    signer: ChainSigner,
     signer_account: AccountId32,
     proxy_for: Option<[u8; 32]>,
     config: WriterConfig,
@@ -222,6 +263,8 @@ struct Writer {
     /// The periodic work this process hosts because it holds the lease; it
     /// runs only while the lease heartbeat holds.
     passes: Passes,
+    /// Settles dotNS pending claims between the dotNS lane's passes.
+    settler: Settler,
 }
 
 impl Writer {
@@ -270,6 +313,7 @@ impl Writer {
             people,
             dotns,
             passes,
+            settler,
         } = self;
         let (pool, chain, signer_account, config) = (&*pool, &*chain, &*signer_account, &*config);
         let proxy_for = *proxy_for;
@@ -289,13 +333,17 @@ impl Writer {
                     landed.notify_one();
                 }
             },
+            async |_| {},
         );
+        // Settlement shares the dotNS lane's signer nonce, so it runs inside
+        // that lane, after a pass with nothing left to do.
         let dotns_lane = run_lane(
             dotns,
             cx,
             config,
             async || sleep_or_wake(config.poll_interval, &landed).await,
             |_| {},
+            async |drain| settler.step(drain, cx).await,
         );
         let periodic = every(
             async || {
@@ -310,13 +358,16 @@ impl Writer {
 }
 
 /// Supervise one lane: restart it, run its passes, and restart it again after
-/// any failure but a lost lease. `after_pass` sees the drain after every pass.
+/// any failure but a lost lease. `after_pass` sees the drain after every pass,
+/// and `between` gets it after a pass that left nothing to do, before the lane
+/// idles.
 async fn run_lane<L: Lane>(
     drain: &mut Drain<L>,
     cx: &Cx<'_>,
     config: &WriterConfig,
     mut idle: impl AsyncFnMut(),
     mut after_pass: impl FnMut(&Drain<L>),
+    mut between: impl AsyncFnMut(&mut Drain<L>),
 ) -> WriterError {
     supervise(
         L::NAME,
@@ -327,6 +378,9 @@ async fn run_lane<L: Lane>(
                 async || {
                     let idle = drain.pass(cx).await;
                     after_pass(drain);
+                    if matches!(idle, Ok(true)) {
+                        between(drain).await;
+                    }
                     idle
                 },
                 &mut idle,
@@ -378,7 +432,7 @@ fn env_u16(key: &str, default: u16) -> u16 {
 fn cx_of<'a>(
     pool: &'a PgPool,
     guard: &'a Guard,
-    signer: &'a WriterSigner,
+    signer: &'a ChainSigner,
     signer_account: &'a AccountId32,
     proxy_for: Option<[u8; 32]>,
     config: &WriterConfig,
@@ -399,10 +453,24 @@ fn cx_of<'a>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_failed_row_is_held_well_past_its_last_transaction_dying() {
+        // A People block time no network this backend serves exceeds.
+        const SLOWEST_BLOCK_SECS: i64 = 12;
+        let mortality_window = time::Duration::seconds(
+            i64::try_from(PEOPLE_TX_MORTALITY_BLOCKS).unwrap() * SLOWEST_BLOCK_SECS,
+        );
+        assert!(
+            super::super::outbox::FAILED_DISCRIMINATOR_HOLD >= mortality_window * 2,
+            "the hold must cover the mortality window twice over, for a stalled chain"
+        );
+    }
+
     const FROM_ENV_VARS: &[&str] = &[
         "DEVICE_ATTESTATION_DATABASE_URL",
         "PEOPLE_RPC_URL",
         "CHAIN_WRITER_SIGNER_SURI",
+        "CHAIN_WRITER_SIGNER_KMS_KEY",
         "ATTESTER_ACCOUNT",
         "CHAIN_WRITER_HOLDER_ID",
         "CHAIN_WRITER_LEASE_NAME",
@@ -418,6 +486,10 @@ mod tests {
         "ATTESTER_ALLOWANCE_FLOOR",
         "ATTESTER_SIGNER_BALANCE_FLOOR_PLANCK",
         "ASSET_HUB_RPC_URL",
+        "DOTNS_SETTLE_ENABLED",
+        "DOTNS_SETTLE_INTERVAL_SECS",
+        "DOTNS_SETTLE_CLAIM_LIMIT",
+        "DOTNS_SETTLE_MAX_ACCOUNTS",
     ];
 
     const REQUIRED_ENV: &[(&str, &str)] = &[
@@ -473,6 +545,10 @@ mod tests {
             ("ATTESTER_ALLOWANCE_FLOOR", "250"),
             ("ATTESTER_SIGNER_BALANCE_FLOOR_PLANCK", "123456789012"),
             ("ASSET_HUB_RPC_URL", "wss://asset-hub.example"),
+            ("DOTNS_SETTLE_ENABLED", "true"),
+            ("DOTNS_SETTLE_INTERVAL_SECS", "30"),
+            ("DOTNS_SETTLE_CLAIM_LIMIT", "4"),
+            ("DOTNS_SETTLE_MAX_ACCOUNTS", "2"),
         ])
         .unwrap();
         assert_eq!(
@@ -481,7 +557,9 @@ mod tests {
         );
         assert_eq!(config.people_rpc_url, "wss://people.example");
         assert_eq!(config.asset_hub_rpc_url, "wss://asset-hub.example");
-        assert_eq!(config.signer_suri.expose_secret(), "//Writer");
+        assert!(
+            matches!(&config.signer, SignerSource::Secret(suri) if suri.expose_secret() == "//Writer")
+        );
         let alice: [u8; 32] = hex::decode(ALICE_HEX).unwrap().try_into().unwrap();
         assert_eq!(config.attester, alice);
         assert_eq!(config.holder_id, "writer-test-1");
@@ -497,6 +575,16 @@ mod tests {
         assert_eq!(config.resource_poll_interval, Duration::from_secs(120));
         assert_eq!(config.allowance_floor, 250);
         assert_eq!(config.signer_balance_floor_planck, 123_456_789_012);
+        assert_eq!(
+            config.settle,
+            SettleConfig {
+                enabled: true,
+                interval: Duration::from_secs(30),
+                claim_limit: 4,
+                max_accounts: 2,
+            },
+            "every settlement knob is read"
+        );
 
         let config = from_env_with(REQUIRED_ENV).unwrap();
         assert_eq!(
@@ -525,6 +613,16 @@ mod tests {
         assert_eq!(config.resource_poll_interval, Duration::from_secs(60));
         assert_eq!(config.allowance_floor, 100);
         assert_eq!(config.signer_balance_floor_planck, 10_000_000_000);
+        assert_eq!(
+            config.settle,
+            SettleConfig {
+                enabled: false,
+                interval: Duration::from_secs(60),
+                claim_limit: 10,
+                max_accounts: 5,
+            },
+            "settlement spends the signer's funds, so it is off unless asked for"
+        );
 
         let mut vars = REQUIRED_ENV.to_vec();
         vars.push(("CHAIN_WRITER_HOLDER_ID", "   "));
@@ -542,6 +640,39 @@ mod tests {
             err.to_string().contains("CHAIN_WRITER_SIGNER_SURI"),
             "{err}"
         );
+
+        // A Cloud KMS key version instead of the secret.
+        const KMS_KEY: &str = "projects/example-project/locations/us-east1/keyRings/dub/\
+                               cryptoKeys/chain-writer/cryptoKeyVersions/1";
+        let with_signer = |signer: &[(&'static str, &'static str)]| {
+            let mut vars: Vec<(&str, &str)> = REQUIRED_ENV
+                .iter()
+                .copied()
+                .filter(|(key, _)| *key != "CHAIN_WRITER_SIGNER_SURI")
+                .collect();
+            vars.extend_from_slice(signer);
+            from_env_with(&vars)
+        };
+        let config = with_signer(&[("CHAIN_WRITER_SIGNER_KMS_KEY", KMS_KEY)]).unwrap();
+        assert!(matches!(&config.signer, SignerSource::Kms(name) if name == KMS_KEY));
+        let err = with_signer(&[
+            ("CHAIN_WRITER_SIGNER_SURI", "//Writer"),
+            ("CHAIN_WRITER_SIGNER_KMS_KEY", KMS_KEY),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("both set"), "{err}");
+        assert!(
+            !err.contains("//Writer"),
+            "the secret is never echoed: {err}"
+        );
+        let err = with_signer(&[(
+            "CHAIN_WRITER_SIGNER_KMS_KEY",
+            "projects/example-project/locations/us-east1/keyRings/dub/cryptoKeys/chain-writer",
+        )])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("key version name"), "{err}");
 
         let mut vars = vec![
             (
