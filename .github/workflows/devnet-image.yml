@@ -34,11 +34,15 @@ jobs:
             exit 1
           fi
 
+  # cargo-deny's advisories run on pull requests and on pushes to main, where new
+  # advisories surface; a devnet image waits on the build, the tests and the
+  # bans, licenses and sources checks.
   check:
     needs: guard
     uses: ./.github/workflows/check.yml
     with:
       ref: ${{ github.sha }}
+      skip_advisories: true
 
   push:
     needs: [guard, check]
