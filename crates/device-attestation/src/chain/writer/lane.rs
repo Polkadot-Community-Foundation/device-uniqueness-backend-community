@@ -9,10 +9,10 @@ use time::OffsetDateTime;
 
 use super::{
     engine::{
-        Cx, PARK_BACKOFF_SECS, SIGNER_CONTENTION_BACKOFF_SECS, STALE_NONCE,
-        STALE_NONCE_BACKOFF_SECS,
+        Cx, Drain, PARK_BACKOFF_SECS, SIGNER_CONTENTION_BACKOFF_SECS, STALE_NONCE_BACKOFF_SECS,
     },
     error::WriterError,
+    failure::Failure,
     link::Link as ChainLink,
     observe::record_submit_outcome,
 };
@@ -61,10 +61,16 @@ pub(super) enum Defer {
     /// signed for a runtime upgrade not enacted yet. Spends no attempt;
     /// `reason` says which.
     NotYet,
+    /// The row's transaction ended without a verdict and the chain shows it
+    /// never landed. Spends no attempt.
+    Unlanded,
 }
 
-pub(super) trait Lane {
+pub(super) trait Lane: Sized {
     type Chain: NameRegistry;
+
+    /// What the lane keeps between passes beyond [`Drain`]'s own state.
+    type Pipe: Default;
 
     /// The connection this lane runs against, and its park policy.
     type Link: ChainLink<Chain = Self::Chain, Ctx = Self::Ctx>;
@@ -109,12 +115,31 @@ pub(super) trait Lane {
         rows: &[(&Reservation, [u8; 32])],
     ) -> Result<Vec<Result<(), String>>>;
 
+    /// Write `outcome` on `r`. With `fence`, only while the row is still
+    /// `SUBMITTING` with that transaction; a row that moved on is skipped.
     async fn record(
         pool: &PgPool,
         guard: &Guard,
         r: &Reservation,
         outcome: Outcome<'_>,
+        fence: Option<&str>,
     ) -> Result<(), WriterError>;
+
+    /// One pass. By default the sequential pass: one claimed set, submitted
+    /// and awaited to finality.
+    async fn pass(drain: &mut Drain<Self>, cx: &Cx<'_>) -> Result<bool, WriterError> {
+        drain.sequential_pass(cx).await
+    }
+
+    /// Bring the lane up from an unknown state.
+    async fn restart(drain: &mut Drain<Self>, cx: &Cx<'_>) -> Result<(), WriterError> {
+        drain.sequential_restart(cx).await
+    }
+
+    /// Whether work outside the lane may borrow its nonce now.
+    fn aside_ready(_drain: &Drain<Self>) -> bool {
+        true
+    }
 }
 
 pub(super) enum Gate {
@@ -143,8 +168,8 @@ impl Gate {
 /// Re-queue a row for a failure that belongs to the signer's nonce rather than
 /// to the row. Spends no attempt, so a pool jam that outlives the whole retry
 /// budget cannot turn a perfectly valid registration terminal.
-pub(super) fn signer_defer(reason: &str) -> Outcome<'_> {
-    let (backoff, cause) = signer_defer_cause(reason);
+pub(super) fn signer_defer<'a>(failure: &Failure, reason: &'a str) -> Outcome<'a> {
+    let (backoff, cause) = signer_defer_cause(failure);
     Outcome::Defer {
         until: OffsetDateTime::now_utc() + time::Duration::seconds(backoff),
         reason,
@@ -152,8 +177,8 @@ pub(super) fn signer_defer(reason: &str) -> Outcome<'_> {
     }
 }
 
-fn signer_defer_cause(reason: &str) -> (i64, Defer) {
-    if reason.contains(STALE_NONCE) {
+fn signer_defer_cause(failure: &Failure) -> (i64, Defer) {
+    if failure.is_stale_nonce() {
         (STALE_NONCE_BACKOFF_SECS, Defer::StaleNonce)
     } else {
         (SIGNER_CONTENTION_BACKOFF_SECS, Defer::Signer)
@@ -193,6 +218,17 @@ pub(super) fn observe_defer(
                 reason,
                 "submission deferred without spending an attempt; the signer's nonce was \
                  already consumed on chain, re-reading it next pass"
+            );
+        }
+        Defer::Unlanded => {
+            record_submit_outcome(lane, "deferred");
+            tracing::warn!(
+                lane,
+                id = r.id,
+                username = %r.full_username,
+                until = %until,
+                reason,
+                "re-queued without spending an attempt; its transaction never landed"
             );
         }
         Defer::NotYet => tracing::warn!(
@@ -320,18 +356,21 @@ mod tests {
 
     #[test]
     fn a_stale_nonce_is_told_apart_from_a_pool_jam() {
-        let outdated = "Error during transaction progress: The transaction is not valid: \
-                        Invalid transaction: Transaction is outdated";
+        use super::super::failure::Refusal;
+        use subxt::transactions::TransactionInvalid;
+
         assert_eq!(
-            signer_defer_cause(outdated),
+            signer_defer_cause(&Failure::Refused(Refusal::Invalid(
+                TransactionInvalid::Stale
+            ))),
             (STALE_NONCE_BACKOFF_SECS, Defer::StaleNonce)
         );
         assert_eq!(
-            signer_defer_cause("Priority is too low: (278 vs 278)"),
+            signer_defer_cause(&Failure::Refused(Refusal::TooLowPriority)),
             (SIGNER_CONTENTION_BACKOFF_SECS, Defer::Signer)
         );
         assert_eq!(
-            signer_defer_cause("finalization timed out"),
+            signer_defer_cause(&Failure::FinalizeTimeout),
             (SIGNER_CONTENTION_BACKOFF_SECS, Defer::Signer)
         );
     }

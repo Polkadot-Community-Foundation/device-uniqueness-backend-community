@@ -321,12 +321,22 @@ Operational invariants an agent must respect when touching the code.
   of the batch itself re-queues the set as `RETRY_AFTER` at an **unchanged** `attempt`, on one shared
   backoff. Only per-item failures spend a row's attempt budget. Without this, eight flapping-RPC
   passes would send a whole claimed set to `FAILED_TERMINAL` for a fault no row caused.
+- **A failed submission is classified by its type, never its text.** The writer reads subxt's
+  typed errors: a lost connection or a dropped subscription is transport; a finalization that
+  outlasts `CHAIN_WRITER_FINALIZE_SECS` is its own case; a pool refusal is the node's answer. For a
+  refusal it asks the runtime why, validating the same bytes again at the best block the pool
+  judges by (`TaggedTransactionQueue`), and gets subxt's `TransactionInvalid` (`Payment`, `Stale`,
+  `BadProof`, `ExhaustsResources`, …). A refusal the runtime does *not* share means the pool
+  turned the transaction away over one it already holds — the identical transaction, or another
+  of ours at that nonce. `transactionWatch_v1` reports both the same way, so the writer treats the
+  transaction as one that may still land. The legacy RPC's pool codes (1013 already imported,
+  1014 too low priority) are read as codes. Only a dispatch error is still read by name
+  (`Pallet::Error`), since the classification rules below are written against those names.
 - **The batch-size ceiling is a maximum, not a fixed claim size, and each lane has its own.** Each lane holds an adaptive
   size (AIMD, `chain_client::settle_batch_size`): halved when a batch is refused as too big
-  (`Transaction would exhaust the block limits`) or fails for a reason the writer does not recognise
+  (`InvalidTransaction::ExhaustsResources`) or fails for a reason the writer does not recognise
   (floor 1), but not when the failure would repeat at any size — a read before submission, a nonce
-  held or already spent, a finalization timeout, a lost connection to the node (recognised from
-  the subxt error type, not its text). It grows by
+  held or already spent, a finalization timeout, a lost connection to the node. It grows by
   one per successful submission, capped at the configured value and at one below the smallest size
   known to have failed — the lane re-probes that size only after a long clean run, so a chain that
   rejects every batch of two or more converges on 1 instead of alternating forever. The two lanes size independently,
@@ -424,6 +434,26 @@ Operational invariants an agent must respect when touching the code.
   lapse under the other lane or the periodic passes. Only a lost lease ends both, at once, mid-pass
   if need be — safe because a row is marked `SUBMITTING` before its extrinsic is broadcast, so the
   next holder's reconcile settles it.
+- **The dotNS lane is pipelined; the People lane is sequential.** The People lane sends one
+  extrinsic and waits for it to finalize before the next. The dotNS lane keeps up to
+  `CHAIN_WRITER_DOTNS_IN_FLIGHT` extrinsics waiting for inclusion at once, on consecutive nonces of
+  its signer, and follows each with a watch until it finalizes; a slot frees when its extrinsic is
+  in a best block. Its transactions are mortal (64 blocks). The rule that keeps this safe: **a row
+  whose transaction ended without a verdict stays `SUBMITTING` until chain evidence settles it**
+  — dropped, invalid after acceptance, timed out, an unanswered broadcast, a lost subscription, or
+  a restart. A sweep then reads, at the finalized block, the signer's nonce and the row's owner;
+  once the nonce has passed the row's or its mortality has run out, it looks for the transaction's
+  hash in the finalized bodies of its mortality window. Found → its real verdict from that block's
+  events (or one attempt, if the node pruned the state or its events do not decode). Not found,
+  with every body read → it never landed, re-queued without an attempt. An unreadable body → the row
+  waits, and once five sweeps in a row could not read it, it is re-queued at the cost of one
+  attempt: the transaction is decided and the row's candidate does not own the name, so sending it
+  again cannot register it twice. The decision uses blocks and nonces, never time, and replaces
+  the restart reconcile for this lane. A sweep's chain reads are bounded by a share of the
+  finalization timeout, so a slow RPC cannot hold a pass past the lane's stall bound; the bodies it
+  has read are kept across restarts, so the next sweep resumes where the last one stopped. Every write from a
+  watch or the sweep is fenced on `dotns_tx_hash`, so a late result never overwrites a row that has
+  moved on.
 - **The dotNS gateway lane is a second state machine on the same row.** Usernames
   live in two independent stores with no bridge between them. People
   `Resources::UsernameOwnerOf` is written by `PeopleLite.attest`. The Asset Hub dotNS contracts
@@ -449,7 +479,7 @@ Operational invariants an agent must respect when touching the code.
   is `EXPIRED`: terminal, never retried. A future-dated one is *deferred* behind
   `dotns_not_before` without spending an attempt — the clock resolves it, so failing it would kill
   a row that was always going to succeed. **A signer that cannot pay is deferred on the same
-  reasoning**: `Inability to pay some fees` is rejected at validation, so it enters no block, spends
+  reasoning**: `InvalidTransaction::Payment` is rejected at validation, so it enters no block, spends
   no fee and says nothing about the row. It *parks* — re-queued at an unchanged attempt, never
   counted toward `CHAIN_WRITER_MAX_ATTEMPTS`, never terminal however long the outage runs. The
   budget exists to stop a bad row retrying forever; a funding gap is not a bad row, and burning

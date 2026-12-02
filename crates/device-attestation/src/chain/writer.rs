@@ -15,6 +15,7 @@ mod dotns;
 mod engine;
 mod error;
 mod events;
+mod failure;
 #[cfg(test)]
 mod fixtures;
 mod lane;
@@ -22,6 +23,7 @@ mod link;
 mod observe;
 mod passes;
 mod people;
+mod pipeline;
 mod settle;
 mod supervise;
 mod tx;
@@ -44,6 +46,11 @@ const DEFAULT_BATCH_SIZE: u16 = 25;
 /// The same, for the dotNS (Asset Hub) lane and `CHAIN_WRITER_DOTNS_BATCH_SIZE`.
 /// Deliberately small.
 const DEFAULT_DOTNS_BATCH_SIZE: u16 = 3;
+
+/// Most dotNS transactions pending inclusion at once when
+/// `CHAIN_WRITER_DOTNS_IN_FLIGHT` is unset: 1, the sequential pace, until a
+/// wider window's gain has been measured on a live Asset Hub.
+const DEFAULT_DOTNS_IN_FLIGHT: u16 = 1;
 
 /// How many blocks a People registration transaction stays valid after the
 /// block it is dated from (see `people::birth_block`): the finalized block, or
@@ -94,6 +101,10 @@ pub struct WriterConfig {
     /// The same, for the dotNS (Asset Hub) lane, whose per-extrinsic weight
     /// budget is a different and much tighter one
     pub dotns_batch_size: u16,
+    /// Most dotNS transactions pending inclusion at once
+    /// (`CHAIN_WRITER_DOTNS_IN_FLIGHT`). 1 keeps the lane's sequential pass
+    /// structure; see `chain::writer::pipeline`.
+    pub dotns_in_flight: u16,
     /// Per-submit finalization timeout.
     pub finalize_timeout: Duration,
     /// Max submit attempts before a row is failed terminally.
@@ -152,6 +163,8 @@ impl WriterConfig {
             poll_interval: Duration::from_secs(env_u64("CHAIN_WRITER_POLL_SECS", 2)),
             batch_size: env_u16("CHAIN_WRITER_BATCH_SIZE", DEFAULT_BATCH_SIZE),
             dotns_batch_size: env_u16("CHAIN_WRITER_DOTNS_BATCH_SIZE", DEFAULT_DOTNS_BATCH_SIZE),
+            dotns_in_flight: env_u16("CHAIN_WRITER_DOTNS_IN_FLIGHT", DEFAULT_DOTNS_IN_FLIGHT)
+                .max(1),
             finalize_timeout: Duration::from_secs(env_u64("CHAIN_WRITER_FINALIZE_SECS", 120)),
             max_attempts: env_u64("CHAIN_WRITER_MAX_ATTEMPTS", 8) as i32,
             queue_enabled: crate::config::env_bool("QUEUE_ENABLED", false)?,
@@ -220,6 +233,12 @@ pub async fn run(config: WriterConfig) -> Result<(), WriterError> {
     let dotns_link = DotnsLink::new(asset_hub_rpc, config_attester);
     let passes = Passes::new(&config, dotns_link.subscribe());
     let settler = Settler::new(config.settle, config.signer_balance_floor_planck);
+    let mut dotns = Drain::new(dotns_batch_max, dotns_link);
+    dotns.pipe = pipeline::Pipeline::new(
+        usize::from(config.dotns_in_flight),
+        config.poll_interval,
+        config.settle.enabled.then_some(config.settle.interval),
+    );
     let mut writer = Writer {
         pool,
         chain,
@@ -228,7 +247,7 @@ pub async fn run(config: WriterConfig) -> Result<(), WriterError> {
         proxy_for,
         config,
         people: Drain::new(batch_max, PeopleLink(chain_for_lane, config_attester)),
-        dotns: Drain::new(dotns_batch_max, dotns_link),
+        dotns,
         passes,
         settler,
     };
@@ -461,6 +480,7 @@ mod tests {
         "CHAIN_WRITER_POLL_SECS",
         "CHAIN_WRITER_BATCH_SIZE",
         "CHAIN_WRITER_DOTNS_BATCH_SIZE",
+        "CHAIN_WRITER_DOTNS_IN_FLIGHT",
         "CHAIN_WRITER_FINALIZE_SECS",
         "CHAIN_WRITER_MAX_ATTEMPTS",
         "QUEUE_ENABLED",
@@ -521,6 +541,7 @@ mod tests {
             ("CHAIN_WRITER_POLL_SECS", "3"),
             ("CHAIN_WRITER_BATCH_SIZE", "50"),
             ("CHAIN_WRITER_DOTNS_BATCH_SIZE", "5"),
+            ("CHAIN_WRITER_DOTNS_IN_FLIGHT", "4"),
             ("CHAIN_WRITER_FINALIZE_SECS", "90"),
             ("CHAIN_WRITER_MAX_ATTEMPTS", "4"),
             ("QUEUE_ENABLED", "yes"),
@@ -550,6 +571,7 @@ mod tests {
         assert_eq!(config.poll_interval, Duration::from_secs(3));
         assert_eq!(config.batch_size, 50);
         assert_eq!(config.dotns_batch_size, 5);
+        assert_eq!(config.dotns_in_flight, 4);
         assert_eq!(config.finalize_timeout, Duration::from_secs(90));
         assert_eq!(config.max_attempts, 4);
         assert!(config.queue_enabled);
@@ -584,6 +606,10 @@ mod tests {
         assert_eq!(
             config.dotns_batch_size, 3,
             "the dotNS lane's default is its own, and far below the People lane's"
+        );
+        assert_eq!(
+            config.dotns_in_flight, 1,
+            "the pipelined window is opt-in until its gain is measured"
         );
         assert_eq!(config.finalize_timeout, Duration::from_secs(120));
         assert_eq!(config.max_attempts, 8);

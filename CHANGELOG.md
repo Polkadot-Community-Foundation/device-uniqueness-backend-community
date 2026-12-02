@@ -57,6 +57,37 @@ plan that rotation with the app teams. Local checkouts run `just dev-secrets`.
   connection to the node (a dropped or reconnecting connection, a request
   timeout, an ended status stream), which would fail the same way at any size.
   Those still back off.
+- **The writer reads why a submission failed from subxt's types, not its
+  text.** A pool refusal is validated again at the best block
+  (`TaggedTransactionQueue`), and the runtime's `TransactionInvalid` decides
+  what happens to the row: `Payment` parks, `Stale`, `BadProof` and
+  `AncientBirthBlock` defer without an attempt, `ExhaustsResources` halves the
+  batch. A refusal the runtime does not share means the pool already holds the
+  transaction or another at its nonce; it defers too, and on the pipelined
+  dotNS lane its rows wait for chain evidence, since the held copy may land
+  (`dub_dotns_nonce_resync_total{cause="held"}`). The legacy RPC's pool codes
+  1013 and 1014 are read as codes, and lost connections from subxt's error
+  types. Rows record the node's own words as before. Only dispatch errors are
+  still matched by `Pallet::Error` name.
+- **The dotNS lane is pipelined.** Up to `CHAIN_WRITER_DOTNS_IN_FLIGHT`
+  Asset Hub transactions wait for inclusion at once, on consecutive nonces,
+  each followed to finality; a slot frees when its transaction is in a best
+  block. The default is 1, the old send–finalize–send pace, until a wider
+  window's gain has been measured; raising it lets a name reach Asset Hub
+  without waiting for the previous one to finalize. dotNS transactions are now mortal (64
+  blocks). A row whose transaction ends without a verdict stays `SUBMITTING`
+  until a sweep settles it from chain evidence, instead of being deferred 30 s
+  and resent. Migration `0014` adds `dotns_nonce`, `dotns_birth_block`,
+  `dotns_included_block` and `dotns_calls`. **Requires** the Asset Hub RPC node
+  to keep block bodies (default block pruning), and
+  `ATTESTER_SIGNER_BALANCE_FLOOR_PLANCK` at least `CHAIN_WRITER_DOTNS_IN_FLIGHT`
+  fees. After the deploy the lane holds new
+  broadcasts until rows a previous writer left `SUBMITTING` are released. New
+  metrics: `dub_dotns_in_flight`, `dub_dotns_unresolved`,
+  `dub_dotns_inclusion_seconds`, `dub_dotns_finality_seconds`,
+  `dub_dotns_breaker_open`, `dub_dotns_sweep_unreadable_total`,
+  `dub_dotns_released_total`, `dub_dotns_nonce_resync_total`,
+  `dub_dotns_fenced_skip_total`.
 - **Vendored `testnet` metadata refreshed to v0.3.6.** `testnet` now builds
   against `next-people-paseo` / `next-asset-hub-paseo` `3006000`
   (individuality v0.3.6). No transaction-extension changes. `3005000` stays in
