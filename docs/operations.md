@@ -204,9 +204,10 @@ runtime, and changing it means rebuilding.
 # so `docker compose build` works too, but bake shares the compile.
 #
 # bake does NOT read .env, so the network comes from the shell here — without
-# these two lines you get a testnet image whatever .env says. See
-# "Choosing a network" above.
+# these lines you get a testnet image whatever .env says. See "Choosing a
+# network" above.
 export DUB_NETWORK=testnet           # or polkadot; must match .env
+export DUB_GIT_COMMIT=$(git rev-parse HEAD)   # the commit /api/v1/version reports
 sudo -E docker buildx bake all
 
 # the environment (migrations run on boot, advisory-locked)
@@ -366,6 +367,7 @@ dub --healthcheck --url http://127.0.0.1:8081/readyz
 
 ```bash
 curl -fsS https://<domain>/readyz                                    # {"chain":"up","db":"up",…}
+curl -fsS https://<domain>/api/v1/version                            # {"version":"…","commit":"…","network":"…"}
 curl -fsS https://<domain>/api/v1/attester
 curl -fsS 'https://<domain>/api/v1/usernames/search?prefix=alice'    # routed to the indexer
 curl -fsS https://<domain>/docs/ -o /dev/null                        # the API reference

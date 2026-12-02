@@ -38,7 +38,9 @@ Twelve crates today (plans may add more independently-deployable service crates)
   small topology's `all-in-one`). Process wiring only, no
   domain logic: each role module holds that service's former `main` body and enters the service
   crate through its library `routes()` / `run()`. Also serves `--healthcheck` (a GET on this
-  container's own `/readyz`, so an image needs no `curl`). Adding a role means adding it to
+  container's own `/readyz`, so an image needs no `curl`) and `GET /api/v1/version` (`src/version.rs`,
+  merged onto every HTTP role; it is here, not in `http-common`, so a new `DUB_GIT_COMMIT` recompiles
+  only `dub`). Adding a role means adding it to
   `ROLES` **and** to compose — `scripts/verify_role_split.sh` fails if those disagree. Also holds `src/routes.rs`, **the route table**: the ownership map that
   `gateway/Caddyfile` proxies, in Rust, which `--role all-in-one` serves so a consumer can run the
   whole API with no edge. `all-in-one` is accepted by `--role` but deliberately **absent from
@@ -86,7 +88,9 @@ Each service's boundary, persistence, endpoints, and data-flow invariants are in
   `docker buildx bake all` builds it from one `cargo build -p dub`. What makes a container a given
   service is its role — compose `command: ["--role", "<svc>"]` — never a different image. The image
   carries `ENTRYPOINT ["dub"]` and **no `CMD`**, so an argument-less container fails loudly instead
-  of defaulting into somebody's service.
+  of defaulting into somebody's service. The build context excludes `.git`, so the commit that
+  `/api/v1/version` reports comes from the `DUB_GIT_COMMIT` build arg; `image.yml` and `release.yml`
+  set it from their checkout, and a build without it reports `commit: null`.
   `scripts/verify_role_split.sh` (in `check.yml`) fails if a compose service names a role
   `dub --list-roles` does not accept, if a role is claimed by more than one or by none, if a
   service name and its role disagree, if the services drift onto different image references, or if a
