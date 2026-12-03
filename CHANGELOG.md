@@ -8,6 +8,155 @@ Pre-1.0, a breaking change bumps the **minor**. Pin an exact `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-02
+
+Runtime versions this release targets:
+
+| build      | People runtime      | spec_version |
+| ---------- | ------------------- | ------------ |
+| `testnet`  | `next-people-paseo` | 3006000      |
+| `polkadot` | `people-polkadot`   | 2005003      |
+
+**Upgrading.** No signing secret, verify key or chain endpoint has a default
+any more, in the binaries or in `docker-compose.yml`. Set `JWT_ED25519_SECRET`,
+`JWT_ED25519_PUBLIC_KEY` (or `JWT_JWKS_JSON`), `PEOPLE_RPC_URL`,
+`ASSET_HUB_RPC_URL`, `CHAIN_WRITER_SIGNER_SURI`, `INVITE_INVITER_SIGNER_SURI`
+(testnet) and, under `TURN_PROVIDER=coturn`, `TURN_SECRET` explicitly. Before upgrading, check that no environment runs a published dev
+value (compare `/.well-known/jwks.json` against `0x8a88e3dd..6f5c`, and the
+relay's `static-auth-secret` against the old placeholders): the new release
+refuses to boot on them, and rotating the JWT seed logs every client out, so
+plan that rotation with the app teams. Local checkouts run `just dev-secrets`.
+
+`username-indexer` (and `all-in-one`) now reads Asset Hub instead of People:
+set `ASSET_HUB_RPC_URL` for it before upgrading. Its first boot rebuilds the
+search projection from Asset Hub. Migration `0014` runs on first boot, after
+which a 0.9.x binary will not start against the database: take a snapshot
+first if you need a way back. Deploy this release before the
+`DotnsGateway` limits runtime (individuality-community#253) is enacted; see
+the dotNS entries below.
+
+### Changed
+
+- **`username-indexer` reads Asset Hub instead of People, and needs
+  `ASSET_HUB_RPC_URL` in place of `PEOPLE_RPC_URL`.** It projects
+  `DotnsGateway::AccountNames`, which holds every device name with its chat
+  key, and follows the gateway's `NameReserved` / `NameRegistered` events,
+  since People's `Resources` stops keeping usernames
+  (paritytech/individuality-community#129). The first boot against an existing
+  database rebuilds the projection from Asset Hub (the genesis differs).
+  Accounts still render with the People SS58 prefix. An account with no device-name
+  label or no chat key is skipped, and a username that reached People but never
+  Asset Hub is no longer searchable. Set `ASSET_HUB_RPC_URL` for
+  `username-indexer` (and `all-in-one`) before upgrading.
+- **The dotNS lane reads the gateway limits from wherever the runtime keeps
+  them, on every pass.** individuality-community#253 moves `DotnsGateway`'s
+  validity window, future-skew bound and contract-call weight from constants
+  into a `Limits` storage value that governance changes with `set_limits`, and
+  shortens the window from 3 days to 24 h. The writer picks storage or constants
+  from the metadata, so it runs on both shapes, and re-reads them each pass, so
+  a `set_limits` call or a runtime upgrade applies without a restart (the batch
+  cap follows `MaxLimits`, which `reserve_name`'s weight charges, so only an
+  upgrade moves it). On a runtime that keeps the limits as constants backed by
+  `pallet-parameters` (Asset Hub Polkadot before #253), a parameter change shows
+  only after a writer restart or a runtime upgrade: restart the writer after
+  one, or it keeps the old window. A lane whose runtime turns unreadable while connected now
+  parks and redials instead of failing every pass. Releases
+  before this one cannot reconnect the dotNS lane once that runtime is enacted:
+  **deploy this release first**, and drain the dotNS backlog so no row waits out
+  the shorter window. New gauges: `dub_dotns_signature_validity_seconds`,
+  `dub_dotns_future_skew_seconds`, `dub_dotns_batch_cap`, and
+  `dub_dotns_outbox_oldest_signature_age_seconds{status}` (age of the oldest
+  client signature, which the window runs from).
+- **The dotNS batch size follows the chain.** Each pass caps the lane at how
+  many `reserve_name` calls fit in one extrinsic: 3 against today's runtimes, 1
+  after #253, which charges each call 4 MiB of proof up front.
+  `CHAIN_WRITER_DOTNS_BATCH_SIZE` remains an upper bound on top of that.
+- **A whole-batch failure shrinks the batch only when size could be the cause.**
+  Both lanes still halve on `Transaction would exhaust the block limits` and on
+  failures the writer does not recognise, but no longer on a failed read before
+  submission, a held or stale nonce, a finalization timeout, or a lost
+  connection to the node (a dropped or reconnecting connection, a request
+  timeout, an ended status stream), which would fail the same way at any size.
+  Those still back off.
+- **The writer reads why a submission failed from subxt's types, not its
+  text.** A pool refusal is validated again at the best block
+  (`TaggedTransactionQueue`), and the runtime's `TransactionInvalid` decides
+  what happens to the row: `Payment` parks, `Stale`, `BadProof` and
+  `AncientBirthBlock` defer without an attempt, `ExhaustsResources` halves the
+  batch. A refusal the runtime does not share means the pool already holds the
+  transaction or another at its nonce; it defers too, and on the pipelined
+  dotNS lane its rows wait for chain evidence, since the held copy may land
+  (`dub_dotns_nonce_resync_total{cause="held"}`). The legacy RPC's pool codes
+  1013 and 1014 are read as codes, and lost connections from subxt's error
+  types. Rows record the node's own words as before. Only dispatch errors are
+  still matched by `Pallet::Error` name.
+- **The dotNS lane is pipelined.** Up to `CHAIN_WRITER_DOTNS_IN_FLIGHT`
+  Asset Hub transactions wait for inclusion at once, on consecutive nonces,
+  each followed to finality; a slot frees when its transaction is in a best
+  block. The default is 1, the old send–finalize–send pace, until a wider
+  window's gain has been measured; raising it lets a name reach Asset Hub
+  without waiting for the previous one to finalize. dotNS transactions are now mortal (64
+  blocks). A row whose transaction ends without a verdict stays `SUBMITTING`
+  until a sweep settles it from chain evidence, instead of being deferred 30 s
+  and resent. Migration `0014` adds `dotns_nonce`, `dotns_birth_block`,
+  `dotns_included_block` and `dotns_calls`. **Requires** the Asset Hub RPC node
+  to keep block bodies (default block pruning), and
+  `ATTESTER_SIGNER_BALANCE_FLOOR_PLANCK` at least `CHAIN_WRITER_DOTNS_IN_FLIGHT`
+  fees. After the deploy the lane holds new
+  broadcasts until rows a previous writer left `SUBMITTING` are released. New
+  metrics: `dub_dotns_in_flight`, `dub_dotns_unresolved`,
+  `dub_dotns_inclusion_seconds`, `dub_dotns_finality_seconds`,
+  `dub_dotns_breaker_open`, `dub_dotns_sweep_unreadable_total`,
+  `dub_dotns_released_total`, `dub_dotns_nonce_resync_total`,
+  `dub_dotns_fenced_skip_total`.
+- **Vendored `testnet` metadata refreshed to v0.3.6.** `testnet` now builds
+  against `next-people-paseo` / `next-asset-hub-paseo` `3006000`
+  (individuality v0.3.6). No transaction-extension changes. `3005000` stays in
+  `KNOWN_RUNTIMES`, so a binary pointed at a node that has not upgraded yet
+  still signs.
+- **Published dev secrets are refused at boot.** `device-attestation-api`
+  rejects the `0x0101..01` JWT seed, every verify-only service rejects its public
+  key (pinned or inside `JWT_JWKS_JSON`), and `turn-api` rejects both TURN
+  placeholders this repository has shipped. Matching is on decoded bytes, so
+  hex, `0x`-hex and base64 spellings are all caught. An empty
+  `JWT_ED25519_SECRET` now reports as missing instead of a length error.
+  (security_findings#121)
+- **`docker-compose.yml` no longer falls back to committed secrets.**
+  `JWT_ED25519_SECRET`, `JWT_ED25519_PUBLIC_KEY` and `TURN_SECRET` pass through
+  empty when unset, and `.env.example` ships them blank. The chain writer's and
+  invite pool's signer SURIs no longer default to `//Alice` / `//Bob` in compose
+  either; the repo `.env.example` keeps them for local use, and the release
+  bundle ships them blank. The release bundle fails to build if it carries a
+  value for any of these, the Helm chart refuses them at
+  render time, and `scripts/verify_compose_boundaries.sh` fails on any non-empty
+  compose default for them. (security_findings#121)
+- **`PEOPLE_RPC_URL` is required.** `device-attestation-api`, the chain writer
+  and the `registration-queue` advancer no longer fall back to the public Paseo
+  Next endpoint, superseding the "built-in fallbacks" noted for 0.7.0;
+  unset or empty aborts boot. Compose no longer defaults it or
+  `ASSET_HUB_RPC_URL`, so the two cannot end up on different networks by
+  omission. `.env.example` still names the Paseo Next pair for local use.
+  (security_findings#146)
+
+### Added
+
+- `just dev-secrets` (`scripts/dev_secrets.sh`) writes a fresh JWT seed, its
+  public key and, under `coturn`, a `TURN_SECRET` into `.env`.
+- **`GET /api/v1/version` reports the running build.** Every HTTP role, `all-in-one` included, answers `{version, commit, network}` for the binary that is running: the workspace version, the git commit it was built from, and its `DUB_NETWORK`. All three are compiled in, so a deployment setting can't change or disable them. Published images and release binaries record the commit; a build that does not pass `DUB_GIT_COMMIT` reports `commit: null`.
+
+### Fixed
+
+- **The dotNS lane no longer parks after a runtime upgrade that only
+  renumbers types.** The `DotnsGateway::reserve_name` check compared type ids,
+  which are indices into each runtime's own registry; it now compares argument
+  names in order and the call's structural type hash, and a real type change
+  reports as such instead of printing two identical name lists. (#121)
+- **A failed chain dial no longer leaks its websocket.** subxt's background
+  driver kept the connection open after the client was dropped, so the writer's
+  DotnsGateway retry left one Asset Hub connection open every 30 s until the
+  node refused new ones (`429 Too many connections`). The connections the
+  writer and the API dial now close when their last client is dropped. (#121)
+
 ## [0.9.0] - 2026-11-19
 
 Runtime versions this release targets:
@@ -839,7 +988,8 @@ same build:
   the literal placeholder `<base64-secret>`, and `turn-api` refuses to boot on
   invalid base64 — so the documented quickstart crash-looped one service.
 
-[Unreleased]: https://github.com/paritytech/device-uniqueness-backend-community/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/paritytech/device-uniqueness-backend-community/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.10.0
 [0.9.0]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.9.0
 [0.8.2]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.8.2
 [0.8.1]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.8.1
