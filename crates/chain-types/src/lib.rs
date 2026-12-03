@@ -102,6 +102,25 @@ pub fn vendored_spec_version() -> u32 {
     *SPEC_VERSION
 }
 
+/// The SS58 prefix of the People runtime this build targets, read from its
+/// vendored metadata. Accounts are addressed by it across the product, also
+/// where they are read from Asset Hub, whose own prefix can differ (0 against
+/// People's 42 on `testnet`).
+pub fn people_ss58_prefix() -> u16 {
+    static PREFIX: std::sync::LazyLock<u16> = std::sync::LazyLock::new(|| {
+        use subxt::ext::scale_decode::DecodeAsType as _;
+
+        let metadata = metadata_arc();
+        let prefix = metadata
+            .pallet_by_name("System")
+            .and_then(|pallet| pallet.constant_by_name("SS58Prefix"))
+            .expect("vendored metadata carries System::SS58Prefix");
+        u16::decode_as_type(&mut prefix.value(), prefix.ty(), metadata.types())
+            .expect("System::SS58Prefix decodes as a u16")
+    });
+    *PREFIX
+}
+
 macro_rules! delegating_config {
     ($(#[$meta:meta])* $name:ident => $extensions:ident) => {
         $(#[$meta])*
@@ -385,6 +404,16 @@ mod tests {
     use super::*;
     use subxt::storage::Address as _;
 
+    #[test]
+    fn the_people_ss58_prefix_is_the_networks_own() {
+        let expected = if NETWORK == "testnet" { 42 } else { 0 };
+        assert_eq!(
+            people_ss58_prefix(),
+            expected,
+            "paseo-next-v2 People uses 42, polkadot-test People 0"
+        );
+    }
+
     const TUPLE_EXTENSIONS: &[&str] = &[
         "UnitTransactionExtension",
         "AuthorizeValueTransfer",
@@ -622,6 +651,20 @@ mod tests {
             spec_version: 2_005_000,
             tuple: ASSET_HUB_TUPLE_EXTENSIONS,
             extensions: ASSET_HUB_POLKADOT_2005000_EXTENSIONS,
+        },
+        KnownRuntime {
+            env: "paseo-next-v2",
+            spec_name: "next-people-paseo",
+            spec_version: 3_006_000,
+            tuple: TUPLE_EXTENSIONS,
+            extensions: PEOPLE_V3004_EXTENSIONS,
+        },
+        KnownRuntime {
+            env: "paseo-next-v2 asset hub",
+            spec_name: "next-asset-hub-paseo",
+            spec_version: 3_006_000,
+            tuple: ASSET_HUB_TUPLE_EXTENSIONS,
+            extensions: ASSET_HUB_V3004_EXTENSIONS,
         },
         KnownRuntime {
             env: "paseo-next-v2",
@@ -871,7 +914,7 @@ mod tests {
     #[cfg(dub_network = "polkadot")]
     const VENDORED_VERSION: (u32, u32) = (2_005_003, 0);
     #[cfg(not(dub_network = "polkadot"))]
-    const VENDORED_VERSION: (u32, u32) = (3_005_000, 7);
+    const VENDORED_VERSION: (u32, u32) = (3_006_000, 7);
 
     fn people_metadata() -> subxt::ArcMetadata {
         subxt::Metadata::decode_from(METADATA_BYTES)

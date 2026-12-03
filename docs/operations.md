@@ -136,6 +136,24 @@ default, and what breaks if it is wrong:
 cp .env.example .env && chmod 600 .env
 ```
 
+Signing secrets and verify keys ship **empty**, and every service refuses to
+boot without them. In a source checkout, `just dev-secrets` fills them in for
+local use: a fresh `JWT_ED25519_SECRET` and its `JWT_ED25519_PUBLIC_KEY`, plus a
+`TURN_SECRET` when `TURN_PROVIDER=coturn`. It also replaces values an older
+`.env.example` published. Anywhere else, generate them yourself:
+
+```bash
+openssl rand -hex 32      # JWT_ED25519_SECRET (then publish its public key)
+openssl rand -base64 32   # TURN_SECRET, coturn only; must match the relay
+```
+
+Any value this repository ever published as a default (the `0x0101..01` JWT
+seed, its public key `0x8a88e3dd..6f5c`, and the old TURN placeholders) is
+**refused at boot** in every encoding, by `device-attestation-api`, `turn-api`
+and every verify-only service, and by the Helm chart at render time. A
+deployment still running one of them must rotate before upgrading (see
+[Config and secret rotation](#config-and-secret-rotation)).
+
 The values you must decide, at minimum:
 
 | Variable | What it is |
@@ -143,21 +161,25 @@ The values you must decide, at minimum:
 | `DUB_NETWORK` | Which People runtime this build targets — `testnet` or `polkadot`. **Read when the image is built, not when it runs**; see [Choosing a network](#choosing-a-network) directly below. |
 | `COMPOSE_PROFILES` | `invite-tickets` on `testnet`; **empty** on `polkadot`, whose image has no such roles. |
 | `ENV_ID` | This environment's name; suffixes every network alias. |
-| `PEOPLE_RPC_URL` | People Chain RPC. Must be a **full** node serving the legacy `state_queryStorageAt` — see the availability failure mode below. |
-| `ASSET_HUB_RPC_URL` | Asset Hub RPC. **Required** by both `device-attestation-api` (reads `LiteLabelOwner` for availability and the digit choice) and the writer (submits `reserve_name`). Same `state_queryStorageAt` requirement. **Must name the same network as `PEOPLE_RPC_URL`** — a split pair claims labels on the wrong chain, unrecoverably. |
+| `PEOPLE_RPC_URL` | People Chain RPC. **Required**, with no built-in default: every role that reaches the chain refuses to boot without it. Must be a **full** node serving the legacy `state_queryStorageAt` — see the availability failure mode below. |
+| `ASSET_HUB_RPC_URL` | Asset Hub RPC. **Required**, with no built-in default, by `device-attestation-api` (reads `LiteLabelOwner` for availability and the digit choice), the writer (submits `reserve_name`) and `username-indexer` (projects `DotnsGateway::AccountNames`; it has no `PEOPLE_RPC_URL`). Same `state_queryStorageAt` requirement. **Must name the same network as `PEOPLE_RPC_URL`** — a split pair claims labels on the wrong chain, unrecoverably. |
 | `ATTESTER_ACCOUNT` | The on-chain attester authority (SS58). |
 | `CHAIN_WRITER_SIGNER_SURI` | The writer's signing key; must be an authorized attester or its proxy, and funded. Or `CHAIN_WRITER_SIGNER_KMS_KEY` instead, on Google Cloud: see [Signing keys in Cloud KMS](#signing-keys-in-cloud-kms). |
-| `JWT_ED25519_SECRET` | 32 bytes. `device-attestation-api` only. |
-| `JWT_ED25519_PUBLIC_KEY` or `JWT_JWKS_JSON` | The verify-only half, for the other services. |
+| `JWT_ED25519_SECRET` | 32 bytes. `device-attestation-api` only. **Required**, no default; published dev seeds are refused. |
+| `JWT_ED25519_PUBLIC_KEY` or `JWT_JWKS_JSON` | The verify-only half, for the other services. **Required**, no default; the published dev key is refused on both. |
 | `INVITE_INVITER_SIGNER_SURI` | `testnet` only: the invite pool's own account — **not** the writer's. Unused on `polkadot`. The pool also takes `INVITER_SIGNER_KMS_KEY` instead. |
 | `TURN_PROVIDER` | `cloudflare` (the code default) or `coturn`. Picks which of the two rows below is required. `.env.example` selects `coturn`, because that provider needs no account anywhere and so lets the quickstart stack boot offline. |
 | `TURN_API_TOKEN` + `TURN_KEY_ID` | `cloudflare` only. The token is the secret; the key id is not, but both are `turn-api` only — and `verify_compose_boundaries.sh` fails if either appears on another service. |
-| `TURN_SECRET` + `TURN_REALM` + `ICE_SERVERS` | `coturn` only, all three required. The secret and algorithm must match your relay's `--use-auth-secret` config exactly, and `ICE_SERVERS` must name at least one relay: nothing upstream supplies it on this provider, so an empty list would mint credentials with nothing to use them against. |
+| `TURN_SECRET` + `TURN_REALM` + `ICE_SERVERS` | `coturn` only, all three required. `TURN_SECRET` has no default, and the old published placeholders are refused. The secret and algorithm must match your relay's `--use-auth-secret` config exactly, and `ICE_SERVERS` must name at least one relay: nothing upstream supplies it on this provider, so an empty list would mint credentials with nothing to use them against. |
 
-The defaults in `.env.example` point at a public test network
-(`wss://paseo-people-next-system-rpc.polkadot.io`) and use well-known dev keys (`//Alice`,
-`//Bob`). They exist so `docker compose up` works on a laptop. **Replace every
-one of them before a deployment anyone else can reach.**
+The values in `.env.example` point at a public test network
+(`wss://paseo-people-next-system-rpc.polkadot.io`) and use well-known dev
+signer keys (`//Alice`, `//Bob`). They exist so `docker compose up` works on a
+laptop. **Replace every one of them before a deployment anyone else can
+reach.** The compose file itself carries no chain endpoint, JWT key, TURN
+secret or chain signer SURI: unset in `.env`, each reaches its service empty
+and the service refuses to start, naming it. The release bundle's
+`.env.example` ships the signer SURIs blank as well.
 
 ### Choosing a network
 
@@ -209,9 +231,10 @@ runtime, and changing it means rebuilding.
 # so `docker compose build` works too, but bake shares the compile.
 #
 # bake does NOT read .env, so the network comes from the shell here — without
-# these two lines you get a testnet image whatever .env says. See
-# "Choosing a network" above.
+# these lines you get a testnet image whatever .env says. See "Choosing a
+# network" above.
 export DUB_NETWORK=testnet           # or polkadot; must match .env
+export DUB_GIT_COMMIT=$(git rev-parse HEAD)   # the commit /api/v1/version reports
 sudo -E docker buildx bake all
 
 # the environment (migrations run on boot, advisory-locked)
@@ -371,6 +394,7 @@ dub --healthcheck --url http://127.0.0.1:8081/readyz
 
 ```bash
 curl -fsS https://<domain>/readyz                                    # {"chain":"up","db":"up",…}
+curl -fsS https://<domain>/api/v1/version                            # {"version":"…","commit":"…","network":"…"}
 curl -fsS https://<domain>/api/v1/attester
 curl -fsS 'https://<domain>/api/v1/usernames/search?prefix=alice'    # routed to the indexer
 curl -fsS https://<domain>/docs/ -o /dev/null                        # the API reference
@@ -688,12 +712,17 @@ sudo docker compose exec -T postgres psql -U device_attestation -d device_attest
 `CHAIN_WRITER_BATCH_SIZE` (default 25, the People lane) and
 `CHAIN_WRITER_DOTNS_BATCH_SIZE` (default 3, the dotNS lane) are *maxima*, one
 per lane. `dub_chain_batch_size{lane="people"|"dotns"}` is the size actually in use: it
-halves on every whole-batch failure (floor 1) and climbs back one per successful
+halves when a whole batch is refused as too big, or fails for a reason the writer does
+not recognise (floor 1), and climbs back one per successful
 submission, but never back into the smallest size it has seen fail — that one is
 retried only after 20 consecutive successful submissions. A chain that rejects
 *every* batch of two or more (a proxy whose `ProxyType` allows the inner call but
 not `Utility.force_batch` is the case to check first) therefore settles at a size
-of 1 rather than alternating 1 → 2 → fail and paying a fee on every other pass.
+of 1 rather than alternating 1 → 2 → fail and paying a fee on every other pass. A
+failure that would repeat at any size — a chain read before submission, a nonce held or
+already spent, a finalization timeout, a lost connection to the node (a dropped or
+reconnecting connection, a request timeout, an ended status stream) — backs the set off
+without shrinking the lane.
 
 - Size sitting well below the max, or pinned at 1 → the chain is rejecting whole
   batches. Look for `registration batch failed as a whole` in the logs; the line
@@ -702,15 +731,20 @@ of 1 rather than alternating 1 → 2 → fail and paying a fee on every other pa
   which the halving search resolves on its own within a few passes. If it settles
   much lower than its maximum, lower that lane's maximum to near it so a fresh
   writer does not re-run the search on every restart.
-- The dotNS lane's maximum is 3 for exactly that reason: `reserve_name`
-  dispatches through the DotNS contract on `pallet_revive`, and Asset Hub
-  refuses a `force_batch` of four or more at submission with `Transaction would
-  exhaust the block limits` — the declared weight of the single extrinsic does
-  not fit a block. That refusal is handled (the set is re-queued at an unchanged
-  `attempt` and the lane halves), so the only cost is a few minutes of delay per
-  burst; starting at 3 avoids paying it after every restart, wipe or queue
-  promotion. Raise it only against a runtime whose `reserve_name` got cheaper,
-  and watch `dub_chain_batch_failed_total{lane="dotns"}` when you do.
+- The dotNS lane sizes itself from the chain. Each `reserve_name` is charged
+  the gateway's contract-call weight up front (`MaxLimits.contract_call_weight`,
+  4 MiB of proof, from individuality-community#253 on; `MaxContractCallWeight`,
+  2 MiB, before), so only 1 fits in an extrinsic after
+  individuality-community#253 and 3 before. Each pass reads that and caps the
+  lane at it — `dub_dotns_batch_cap` — on top of `CHAIN_WRITER_DOTNS_BATCH_SIZE`,
+  so a runtime upgrade lowers the size before anything is sent. A `Transaction would exhaust the block limits` refusal still
+  re-queues the set at an unchanged `attempt` and halves the lane.
+- The dotNS lane keeps up to `CHAIN_WRITER_DOTNS_IN_FLIGHT` (default 1)
+  transactions waiting for inclusion at once. At 1 it sends, waits for
+  finality, then sends the next; raising it lets the lane send the next name
+  once the previous one is in a best block instead of waiting for a finality
+  round (~36 s on paseo-next-v2). The throughput gain of a wider window has not
+  been measured yet. See "The pipelined dotNS lane" below.
 - A whole-batch failure does **not** advance any row toward `FAILED_TERMINAL`:
   `attempt` is unchanged and the set is deferred on one shared backoff. Rows
   piling up in `RETRY_AFTER` with a low `attempt` is the batch failing, not the
@@ -751,10 +785,13 @@ sudo docker compose exec -T postgres psql -U device_attestation -d device_attest
 
 - `NULL` — the request carried no `dotns` block, or the row predates the lane.
   There is no backfill; those are never submitted.
-- `EXPIRED` — **not a bug to retry.** `reserve_name` enforces a 3-day window on
-  the client's `signedAt`, and the backend cannot re-sign: only the client holds
-  the candidate key. It means the row sat unsubmitted for days — writer down, or
-  parked in `QUEUED`. The client must re-register.
+- `EXPIRED` — **not a bug to retry.** `reserve_name` enforces a validity window
+  on the client's `signedAt` — `dub_dotns_signature_validity_seconds`, 24 h from
+  individuality-community#253 on (3 days before), and governance can lower it —
+  and the backend cannot re-sign: only the client holds the candidate key. It
+  means the row sat unsubmitted for the whole window — writer down, parked in
+  `QUEUED`, or a backlog deeper than the lane drains in time. The client must
+  re-register.
 - `FAILED_TERMINAL` — inspect `dotns_last_error`. Common causes: `dotns signature
   does not verify` (the client bound it to a different attester than
   `GET /api/v1/attester` returns), `lite label reserved by another account`, or a
@@ -766,8 +803,8 @@ sudo docker compose exec -T postgres psql -U device_attestation -d device_attest
   attempted. Nothing is wrong with the reservation; there is no username to
   attach a name to. Diagnose the People `last_error`.
 - `RETRY_AFTER` with a **future-dated** signature error is not a failure: the
-  client's `signedAt` is further ahead of the chain's clock than
-  `MaxFutureSkewSeconds` allows. It clears itself once `dotns_not_before` passes
+  client's `signedAt` is further ahead of the chain's clock than the gateway's
+  future-skew bound (`dub_dotns_future_skew_seconds`) allows. It clears itself once `dotns_not_before` passes
   and costs no attempt. A steady stream means client clock skew.
 
 Watch `dub_dotns_lane_connected` (`1` up, `0` parked, absent = disabled),
@@ -777,6 +814,44 @@ with rising `PENDING` depth is the expected shape while Asset Hub is down; a
 *connected* lane with rising `PENDING` depth is not. The Asset Hub allowance is a
 **second budget**, separate from People's — either hitting zero stops
 registration in its own half.
+
+Rows expire when the backlog outlasts the signature window, so alert on that
+before clients have to re-register. The repo ships no alert rules; these are the
+expressions to wire into yours:
+
+```promql
+# The oldest unsent row's client signature has used half its window. The
+# signature age is measured from the client's signedAt, which is what the
+# window runs from; `dub_dotns_outbox_oldest_age_seconds` is time in status and
+# resets on every deferral. `scalar()` drops the validity gauge's labels so the
+# two sides compare.
+max(dub_dotns_outbox_oldest_signature_age_seconds{status=~"PENDING|RETRY_AFTER"})
+  > 0.5 * scalar(max(dub_dotns_signature_validity_seconds))
+
+# Rows are expiring.
+delta(dub_dotns_outbox_depth{status="EXPIRED"}[1h]) > 0
+```
+
+`dub_dotns_signature_validity_seconds`, `dub_dotns_future_skew_seconds` and
+`dub_dotns_batch_cap` are read from the chain on every pass with rows due, so a
+`set_limits` call or a runtime upgrade shows on them without a restart. The
+exception is a runtime that still keeps the limits as constants backed by
+`pallet-parameters` (Asset Hub Polkadot until it carries
+individuality-community#253): a constant's value is the one the metadata held
+when the lane connected, so a governance change to one of those parameters
+shows only after the writer restarts (or the lane parks and redials) or the
+runtime upgrades. **Restart the writer after such a parameter change.** Until
+then it holds the old window, and a raised one makes it expire rows the chain
+would still accept. The batch cap follows `MaxLimits`, not `set_limits`: `reserve_name` is charged the
+`MaxLimits` contract-call weight whatever the live limit, so only a runtime
+upgrade moves it. A lane that cannot read its runtime context on a pass parks
+(`dub_dotns_lane_connected` drops to `0`) and redials on its usual interval.
+
+**Before a runtime upgrade that changes the gateway limits** (such as
+individuality-community#253, which shortens the window to 24 h and leaves room
+for one name per transaction): deploy a writer that reads the new shape first —
+an older one cannot reconnect once the upgrade is enacted — and drain the dotNS
+backlog, `QUEUED` rows included, so nothing waits out the shorter window.
 
 `dub_account_free_balance_planck` carries `chain` on **every** series, People
 included. A selector written as `{role="signer"}` alone matches both chains —
@@ -831,6 +906,56 @@ step whose dry run fails as a whole logs `work between passes failed` with the
 dispatch error: `StorageDepositNotEnoughFunds` (Revive error `0x17`) means the
 signer cannot pay the deposit.
 
+### The pipelined dotNS lane
+
+The dotNS lane keeps up to `CHAIN_WRITER_DOTNS_IN_FLIGHT` Asset Hub
+transactions waiting for inclusion and follows each to finality. A row whose transaction ended without a
+verdict stays `SUBMITTING`; the sweep settles it from chain evidence, so
+`SUBMITTING` rows that outlive a transaction's ~2 min mortality are normal while
+the sweep works and are never resent blindly.
+
+**Requirement on `ASSET_HUB_RPC_URL`:** block pruning at its default
+(`archive-canonical`), or keeping at least as many blocks as the longest writer
+outage to tolerate. Default state pruning (256 blocks) is fine. Point it at one
+node, or a load balancer that keeps the connection on one node.
+
+**Signer balance:** set `ATTESTER_SIGNER_BALANCE_FLOOR_PLANCK` to at least
+`CHAIN_WRITER_DOTNS_IN_FLIGHT` times the worst-case `reserve_name` fee, so a full
+window can be paid after settlement has run.
+
+The lane holds new broadcasts, logging why at debug level, while: the window is
+full; finality lags over 32 blocks; settlement has waited over twice its
+interval; rows written by a writer from before this change are not yet released
+(once, after the deploy); or the breaker is open.
+
+Watch:
+
+- `dub_dotns_in_flight{state="pending"|"included"}`, `dub_dotns_unresolved`.
+- `dub_dotns_inclusion_seconds` — broadcast to best block, what clients wait on.
+  `dub_dotns_finality_seconds` — broadcast to finality.
+- `dub_dotns_breaker_open` = 1 — **alert.** Five broadcasts in a row ended with
+  no answer from the pool (`dotns lane breaker opened` in the logs). The lane
+  then sends one probe at a time, waiting after each unanswered one at least as
+  long as a probe can take (12 s) and doubling the wait every time, up to
+  5 min, until the pool answers. Check the Asset Hub RPC endpoint.
+- `dub_dotns_sweep_unreadable_total` rising — **alert.** The sweep could not
+  read a block body in a transaction's window, so those rows wait; after five
+  such sweeps they are re-queued at the cost of one attempt. The RPC node is
+  pruning blocks; see the requirement above.
+- `dotns sweep stopped at its time limit` in the logs — a sweep spends at most a
+  quarter of `CHAIN_WRITER_FINALIZE_SECS` on chain reads; the RPC is slow, and
+  the next sweep resumes from the bodies already read.
+- `dub_dotns_released_total{how}` — how the sweep settled rows: `landed`,
+  `verdict`, `verdict_unreadable` (one attempt spent), `body_unreadable` (a
+  block body stayed unreadable; one attempt spent), `not_included` (re-queued
+  without an attempt), `legacy`.
+- `dub_dotns_nonce_resync_total{cause}` and `dub_dotns_fenced_skip_total` —
+  expected in small numbers; a steady climb of `no_verdict` means transactions
+  are being dropped from the pool. `held` counts broadcasts the pool refused
+  although the runtime accepts them: it already holds that transaction, or
+  another at its nonce, so their rows wait for the sweep like an unanswered
+  broadcast, without counting toward the breaker.
+
 ## Writer rules
 
 - **Exactly one instance.** A nonce lane is (signing account, chain). Never
@@ -839,8 +964,9 @@ signer cannot pay the deposit.
   behind the same single lease. The `writer_lease` table is a best-effort
   deploy-overlap guard only — the chain nonce plus outbox reconciliation is the
   real serializer.
-- Restart-safe: reconciles `SUBMITTING` rows on both chains against chain state
-  rather than resubmitting. A reconcile whose owner read fails logs
+- Restart-safe: never resubmits a `SUBMITTING` row blindly. The People lane
+  reconciles them against chain state; the dotNS lane's sweep settles them from
+  chain evidence (see "The pipelined dotNS lane"). A reconcile whose owner read fails logs
   `reconcile failed; retrying on the next pass` (with a `lane` field) and is
   retried at the start of every pass until it reads every row, so a flaky RPC
   delays those rows but never strands them.
@@ -946,6 +1072,14 @@ run a full bootstrap. Expect one long first boot, a
 `connected chain is not the one this projection was built from` WARN, then
 `finalized username bootstrap complete` with `trigger=ChainChanged`. Nothing to
 do.
+
+The same mechanism rebuilds the projection the first time an indexer whose
+source moved to Asset Hub (`ASSET_HUB_RPC_URL`, replacing its `PEOPLE_RPC_URL`)
+boots against a database built from People: the genesis differs, so it
+re-bootstraps from `DotnsGateway::AccountNames`. Search serves the old rows
+until the rebuild starts, then fills back in as the scan pages through. A device
+name that never reached Asset Hub (its dotNS half failed terminally) is not
+in the rebuilt projection.
 
 **The device-attestation database needs a decision, so it is a script.** Its
 outbox is not derivable from anything: `username_reservations` rows name
@@ -1060,7 +1194,7 @@ you expect.
 |---|---|
 | `POST /api/v1/usernames` answers `409` `Too many pending username claims for this account` | The caller's JWT subject already holds `USERNAME_MAX_OPEN_CLAIMS_PER_SUBJECT` (default 3) open claims, on any base: rows still `QUEUED`, `RESERVED`, `SUBMITTING` or `RETRY_AFTER`, plus `FAILED_TERMINAL` rows for 30 minutes after they failed. It clears as they land or the failures age out. To see what it holds: `select base, status, count(*) from username_reservations where account_id = '<subject>' and status <> 'ASSIGNED' and (status <> 'FAILED_TERMINAL' or updated_at > now() - interval '30 minutes') group by 1, 2;`. Recent `FAILED_TERMINAL` rows dominating is a client whose claims keep failing on chain (read their `last_error`) or someone cycling claims that fail. One honest subject waiting on a long queue (`QUEUE_ENABLED`) with several claims is rare; raise the cap if it is not, or set it to `0` to disable it. To spot many subjects converging on one base (the cap no longer bounds that), `select account_id, count(*) from username_reservations where base = '<base>' and status <> 'ASSIGNED' group by 1 order by 2 desc;`. |
 | `POST /api/v1/usernames` answers `503` `INTAKE_PAUSED` | `INTAKE_PAUSED=true` is set for an [outbox drain](#draining-the-outbox-for-a-people-runtime-upgrade). Unset it once the upgrade is through. |
-| `readyz`: `chain: down` | People Chain RPC unreachable or changed — check `PEOPLE_RPC_URL`. |
+| `readyz`: `chain: down` | The service's chain RPC is unreachable or changed — check `PEOPLE_RPC_URL`, or `ASSET_HUB_RPC_URL` for `username-indexer`. |
 | `readyz`: `asset_hub: down` | Asset Hub RPC unreachable — check `ASSET_HUB_RPC_URL`. Only `device-attestation-api` (and `all-in-one`) gate on it: availability and registration read `LiteLabelOwner` there. |
 | Writer: `registration parked without spending an attempt` / `dotns reservation parked …` | Usually the signer cannot pay fees on that chain. For registrations it can also be the runtime refusing every claim right now: the `reason` names `PeopleLite::NoAttestationAllowance`, `PaidRegistrationLimitReached`, `TooManyLitePeople` or `LitePeopleCollectionNotCreated`. Those are dispatch errors, so unlike a funding park each parked pass pays one fee for the batch it submitted; fix the attester's allowance or the runtime setup and the rows resume on their own. For a funding park: Rows are held in `RETRY_AFTER` at an unchanged `attempt` and resume by themselves once funded — nothing is lost and no restart is needed. Fund the signer named in the accompanying `chain-writer signer balance below floor` warning (`ATTESTER_SIGNER_BALANCE_FLOOR_PLANCK` is the threshold, and the two chains hold **separate** balances for the same account). A park that persists past a top-up is not a funding problem: read the `reason` field. |
 | Writer: `submission deferred without spending an attempt` | The signer's next nonce is held by an earlier transaction of ours still in the node's pool (`priority of the transaction is too low`, `Transaction Already Imported`) or a submit passed `CHAIN_WRITER_FINALIZE_SECS` without being seen finalized. Rows wait 30s at an unchanged `attempt` and resume by themselves; nothing is lost and no restart is needed. Expect a short burst behind one slow inclusion — that is the mechanism working. Persisting for many minutes means the incumbent transaction is not being included: check finality lag and the RPC endpoint, and confirm the signer can pay fees (an unfunded signer parks instead, see the row above). Do **not** restart the writer to clear it — a restart re-reads the nonce and hits the same pool. |
@@ -1083,7 +1217,7 @@ you expect.
 | `username-indexer` never healthy | Check its Postgres, its RPC, and its bootstrap logs. |
 | Search fails while device-attestation routes work | Check the indexer's logs and its edge route; for a direct `readyz`, layer the debug overlay and curl `127.0.0.1:8081`. |
 | A just-registered username is not in search results | With `SPECULATIVE_INDEXING_ENABLED` on (the default) the expected gap is about one block after the registration is *authored*, not after it is finalized. Check `dub_indexer_checkpoint_lag_blocks` first: a climbing lag means the projection is genuinely behind (a restart backlog is replayed block by block). A **flat, near-zero lag** means the indexer is caught up and the row is being withheld downstream — search hides accounts whose `identifier_key` predates chat-spec RFC-0004, so a client that sets that key in a later transaction than the one registering the username is invisible until it lands. |
-| `best block subscription dropped; resubscribing` repeating, or `dub_indexer_subscribed` flapping | The RPC endpoint accepts the subscription and closes it. Retries back off exponentially to 60s, and the `SYNC_INTERVAL_SECS` fallback still forces a pass, so the projection keeps advancing — but at poll speed, not block speed. Check the endpoint's subscription limits, or repoint `PEOPLE_RPC_URL`. |
+| `best block subscription dropped; resubscribing` repeating, or `dub_indexer_subscribed` flapping | The RPC endpoint accepts the subscription and closes it. Retries back off exponentially to 60s, and the `SYNC_INTERVAL_SECS` fallback still forces a pass, so the projection keeps advancing — but at poll speed, not block speed. Check the endpoint's subscription limits, or repoint the indexer's `ASSET_HUB_RPC_URL`. |
 | A username appeared in search and then vanished | Expected, and rare: a speculative row whose block was discarded at the tip. `dub_indexer_speculative_retracted_total` counts them. It re-appears once the registration lands on the canonical chain — usually, but not always: the registration is re-submitted against a chain where the name may since have been taken, and a name is owned by one account forever. If the rate is high, the endpoint's fork rate is high — check `dub_chain_finality_trail_blocks`, or set `SPECULATIVE_INDEXING_ENABLED=false` to serve finalized state only. `dub_indexer_speculative_failed_total` climbing instead means the window could not be read at all; the finalized projection is unaffected, but nothing is being admitted early. |
 | `unfinalized window too wide; admitting nothing new` | The best head has run more than `MAX_SPECULATIVE_WINDOW` (64) blocks ahead of finality, so the chain's finality is stalled rather than merely trailing. The indexer stops admitting new speculative rows and search goes back to finalized-only latency for anything new — but rows already held are still re-checked against the best head every pass, so nothing gets stranded for the length of the stall. Investigate finality on the chain, not the indexer. `dub_indexer_speculative_stood_down_total` counts it. |
 | `turn-api` exits: `TURN_PROOF_PRODUCTS: must list at least one product id` | The proof route is enabled with no accepted product. Every proof is made under a product-scoped context, so the list is required — set it, or turn the feature off. |

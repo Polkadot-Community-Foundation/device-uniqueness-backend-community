@@ -30,7 +30,7 @@ pub struct SignError {
 impl SignError {
     /// A failure that will not pass by itself: a refusal, a missing key, an
     /// answer that cannot be trusted.
-    pub(crate) fn new(why: &'static str) -> Self {
+    pub fn new(why: &'static str) -> Self {
         Self {
             why,
             transient: false,
@@ -38,7 +38,7 @@ impl SignError {
     }
 
     /// A failure likely to pass: unreachable, timed out, throttled, 5xx.
-    pub(crate) fn transient(why: &'static str) -> Self {
+    pub fn transient(why: &'static str) -> Self {
         Self {
             why,
             transient: true,
