@@ -1,13 +1,21 @@
 name: dub-paseo-next-v2
 
 # Local/dev topology: Postgres + the device-attestation binaries, plus the username-indexer
-# The People Chain RPC is external (a public Paseo Next v2 endpoint by default,
-# paired with that network's Asset Hub so the dotNS lane can run), so
+# The People Chain RPC is external (.env.example names a public Paseo Next v2
+# endpoint, paired with that network's Asset Hub so the dotNS lane can run), so
 # `docker compose up` needs outbound internet to reach it.
 #
-# Secrets below use dev-only defaults so `docker compose up` works out of the
-# box. Override anything real via a `.env` file next to this compose file (it is
-# auto-loaded) or the shell environment. NEVER ship these defaults to prod.
+# Signing secrets (JWT seed, TURN secret, both chain signer SURIs), verify keys
+# and chain endpoints have NO default here: an unset one reaches the service as
+# an empty value and the service refuses to boot, naming it. Set them in a
+# `.env` file next to this compose file (it is auto-loaded) or the shell
+# environment. For local use, `cp .env.example .env` supplies the dev signer
+# SURIs and chain endpoints, and `just dev-secrets` writes a fresh JWT seed and
+# its public key. Every JWT/TURN value ever published as a dev default is
+# refused at boot (http_common::config::reject_dev_secret), so a copied example
+# cannot reach production. The remaining dev defaults below (the dev attester
+# and inviter addresses, database passwords) are for local use only. NEVER ship
+# them to prod.
 
 services:
   postgres:
@@ -58,9 +66,10 @@ services:
       # pointing at localhost for host-side `cargo run`. Interpolating that name
       # here would aim every container at its own loopback.
       DEVICE_ATTESTATION_DATABASE_URL: postgres://${DEVICE_ATTESTATION_DB_USER:-device_attestation}:${DEVICE_ATTESTATION_DB_PASSWORD:-device_attestation}@postgres:5432/${DEVICE_ATTESTATION_DB_NAME:-device_attestation}
-      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-wss://paseo-people-next-system-rpc.polkadot.io}
-      # Dev-only 32-byte Ed25519 seed (0x + 64 hex). Replace in prod.
-      JWT_ED25519_SECRET: ${JWT_ED25519_SECRET:-0x0101010101010101010101010101010101010101010101010101010101010101}
+      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-}
+      # 32-byte Ed25519 seed (0x + 64 hex). No default: generate one
+      # (`just dev-secrets` locally, `openssl rand -hex 32` anywhere else).
+      JWT_ED25519_SECRET: ${JWT_ED25519_SECRET:-}
       # Dev default = //Alice, matching the writer SURI below (signer ==
       # attester, so the writer attests directly rather than via proxy).
       ATTESTER_ACCOUNT: ${ATTESTER_ACCOUNT:-5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY}
@@ -107,15 +116,14 @@ services:
       QUEUE_ENABLED: ${QUEUE_ENABLED:-false}
       # Read-only here: availability and the intake's digit choice read
       # LiteLabelOwner. Never submits; only the chain-writer does.
-      ASSET_HUB_RPC_URL: ${ASSET_HUB_RPC_URL:-wss://paseo-asset-hub-next-rpc.polkadot.io}
-      # The PEOPLE_RPC_URL and ASSET_HUB_RPC_URL
-      # defaults both name Paseo Next v2, and that pairing IS the safety property:
-      # split across two networks, the writer would claim LiteLabelOwner on one
-      # for usernames attested on another — a global claim, and unrecoverable,
-      # because only the client can re-sign. An environment that overrides
-      # PEOPLE_RPC_URL MUST repoint ASSET_HUB_RPC_URL in the same .env.
+      ASSET_HUB_RPC_URL: ${ASSET_HUB_RPC_URL:-}
+      # PEOPLE_RPC_URL and ASSET_HUB_RPC_URL have no default and MUST name the
+      # same network, and that pairing IS the safety property: split across two
+      # networks, the writer would claim LiteLabelOwner on one for usernames
+      # attested on another — a global claim, and unrecoverable, because only
+      # the client can re-sign. Set both in the same .env.
       DOTNS_INTAKE_FRESHNESS_MAX_AGE_SECS: ${DOTNS_INTAKE_FRESHNESS_MAX_AGE_SECS:-600}
-      # Matches the gateway pallet's MaxFutureSkewSeconds; see .env.example.
+      # Matches the gateway's default future skew; see .env.example.
       DOTNS_MAX_FUTURE_SKEW_SECS: ${DOTNS_MAX_FUTURE_SKEW_SECS:-30}
       # Prometheus exporter, scraped on the private metrics network only.
       METRICS_ENABLED: ${METRICS_ENABLED:-true}
@@ -161,10 +169,11 @@ services:
     # also contains service-owned signing secrets.
     environment:
       DEVICE_ATTESTATION_DATABASE_URL: postgres://${DEVICE_ATTESTATION_DB_USER:-device_attestation}:${DEVICE_ATTESTATION_DB_PASSWORD:-device_attestation}@postgres:5432/${DEVICE_ATTESTATION_DB_NAME:-device_attestation}
-      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-wss://paseo-people-next-system-rpc.polkadot.io}
-      # Dev signer. In prod the least-privilege proxy key; the writer proxies
-      # whenever ATTESTER_ACCOUNT is not this key.
-      CHAIN_WRITER_SIGNER_SURI: ${CHAIN_WRITER_SIGNER_SURI:-//Alice}
+      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-}
+      # No default (.env.example sets //Alice for dev). In prod the
+      # least-privilege proxy key; the writer proxies whenever ATTESTER_ACCOUNT
+      # is not this key.
+      CHAIN_WRITER_SIGNER_SURI: ${CHAIN_WRITER_SIGNER_SURI:-}
       # Same value device-attestation-api publishes at /api/v1/attester.
       ATTESTER_ACCOUNT: ${ATTESTER_ACCOUNT:-5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY}
       CHAIN_WRITER_HOLDER_ID: ${CHAIN_WRITER_HOLDER_ID:-}
@@ -173,6 +182,7 @@ services:
       CHAIN_WRITER_POLL_SECS: ${CHAIN_WRITER_POLL_SECS:-2}
       CHAIN_WRITER_BATCH_SIZE: ${CHAIN_WRITER_BATCH_SIZE:-25}
       CHAIN_WRITER_DOTNS_BATCH_SIZE: ${CHAIN_WRITER_DOTNS_BATCH_SIZE:-3}
+      CHAIN_WRITER_DOTNS_IN_FLIGHT: ${CHAIN_WRITER_DOTNS_IN_FLIGHT:-1}
       CHAIN_WRITER_FINALIZE_SECS: ${CHAIN_WRITER_FINALIZE_SECS:-120}
       CHAIN_WRITER_MAX_ATTEMPTS: ${CHAIN_WRITER_MAX_ATTEMPTS:-8}
       # dotNS gateway lane (Asset Hub). Not optional: no ASSET_HUB_RPC_URL is a
@@ -183,9 +193,9 @@ services:
       # so the account clients bind their signatures to is this writer's
       # signing origin by construction.
       # The URL below must name the Asset Hub of the same network PEOPLE_RPC_URL
-      # points at, or the writer claims labels on the wrong chain. Both default
-      # to Paseo Next v2; an environment that moves one moves the other.
-      ASSET_HUB_RPC_URL: ${ASSET_HUB_RPC_URL:-wss://paseo-asset-hub-next-rpc.polkadot.io}
+      # points at, or the writer claims labels on the wrong chain. Neither has a
+      # default; an environment that moves one moves the other.
+      ASSET_HUB_RPC_URL: ${ASSET_HUB_RPC_URL:-}
       # Settling dotNS pending claims from the signer, which pays each account's
       # LabelStore deposit. Off unless enabled.
       DOTNS_SETTLE_ENABLED: ${DOTNS_SETTLE_ENABLED:-false}
@@ -237,7 +247,7 @@ services:
     # balances and flips queue rows in the device-attestation DB.
     environment:
       DEVICE_ATTESTATION_DATABASE_URL: postgres://${DEVICE_ATTESTATION_DB_USER:-device_attestation}:${DEVICE_ATTESTATION_DB_PASSWORD:-device_attestation}@postgres:5432/${DEVICE_ATTESTATION_DB_NAME:-device_attestation}
-      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-wss://paseo-people-next-system-rpc.polkadot.io}
+      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-}
       QUEUE_ADVANCE_INTERVAL_SECS: ${QUEUE_ADVANCE_INTERVAL_SECS:-6}
       QUEUE_LEASE_TTL_SECS: ${QUEUE_LEASE_TTL_SECS:-30}
       # Prometheus exporter, scraped on the private metrics network only.
@@ -290,7 +300,9 @@ services:
     environment:
       BIND_ADDR: 0.0.0.0:8080
       INDEXER_DATABASE_URL: postgres://username_indexer:username_indexer@username-indexer-postgres:5432/username_indexer
-      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-wss://paseo-people-next-system-rpc.polkadot.io}
+      # The indexer's source: DotnsGateway::AccountNames holds every device
+      # name. Same network as the other services' PEOPLE_RPC_URL.
+      ASSET_HUB_RPC_URL: ${ASSET_HUB_RPC_URL:-}
       STORAGE_PAGE_SIZE: ${STORAGE_PAGE_SIZE:-1000}
       SYNC_INTERVAL_SECS: ${SYNC_INTERVAL_SECS:-30}
       SPECULATIVE_INDEXING_ENABLED: ${SPECULATIVE_INDEXING_ENABLED:-true}
@@ -308,7 +320,7 @@ services:
       # JWT_ED25519_SECRET: this service can verify device-attestation tokens but
       # can never mint one (enforced by scripts/verify_compose_boundaries.sh).
       JWT_JWKS_JSON: ${JWT_JWKS_JSON:-}
-      JWT_ED25519_PUBLIC_KEY: ${JWT_ED25519_PUBLIC_KEY:-0x8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c}
+      JWT_ED25519_PUBLIC_KEY: ${JWT_ED25519_PUBLIC_KEY:-}
       # Prometheus exporter, scraped on the private metrics network only.
       METRICS_ENABLED: ${METRICS_ENABLED:-true}
       METRICS_ADDR: ${METRICS_ADDR:-0.0.0.0:9090}
@@ -375,11 +387,11 @@ services:
       BIND_ADDR: 0.0.0.0:8080
       INVITE_TICKETS_DATABASE_URL: postgres://invite_tickets:invite_tickets@invite-tickets-postgres:5432/invite_tickets
       PEOPLE_NETWORK: ${PEOPLE_NETWORK:-paseo}
-      # Verifies device-attestation JWTs. Dev default = the public half of
-      # device-attestation-api's dev JWT_ED25519_SECRET above; in prod prefer
-      # JWT_JWKS_JSON from device-attestation's /.well-known/jwks.json.
+      # Verifies device-attestation JWTs: the public half of
+      # device-attestation-api's JWT_ED25519_SECRET above. No default; in prod
+      # prefer JWT_JWKS_JSON from device-attestation's /.well-known/jwks.json.
       JWT_JWKS_JSON: ${JWT_JWKS_JSON:-}
-      JWT_ED25519_PUBLIC_KEY: ${JWT_ED25519_PUBLIC_KEY:-0x8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c}
+      JWT_ED25519_PUBLIC_KEY: ${JWT_ED25519_PUBLIC_KEY:-}
       INVITE_TICKETS_RATE_LIMIT: ${INVITE_TICKETS_RATE_LIMIT:-30}
       INVITE_TICKETS_RATE_LIMIT_WINDOW_SECS: ${INVITE_TICKETS_RATE_LIMIT_WINDOW_SECS:-60}
       # Prometheus exporter, scraped on the private metrics network only.
@@ -424,16 +436,17 @@ services:
         condition: service_healthy
     environment:
       INVITE_TICKETS_DATABASE_URL: postgres://invite_tickets:invite_tickets@invite-tickets-postgres:5432/invite_tickets
-      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-wss://paseo-people-next-system-rpc.polkadot.io}
+      PEOPLE_RPC_URL: ${PEOPLE_RPC_URL:-}
       PEOPLE_NETWORK: ${PEOPLE_NETWORK:-paseo}
-      # Dev signer (unfunded: batches finalize with ItemFailed and no tickets
-      # insert). In prod: the hot invite-inviter key, or a delegate that
-      # proxies for …ADDRESS (the wrap is derived from the two).
+      # Signer: no default (.env.example sets //Bob for dev, unfunded: batches
+      # finalize with ItemFailed and no tickets insert). In prod: the hot
+      # invite-inviter key, or a delegate that proxies for …ADDRESS (the wrap
+      # is derived from the two).
       # Interpolated from INVITE_INVITER_* so the invite pool keeps its own
       # signing account, distinct from every other writer (nonce lanes — see
-      # docs/deploy.md). Dev default = //Bob.
+      # docs/deploy.md). The address keeps its dev default (//Bob's).
       INVITER_ADDRESS: ${INVITE_INVITER_ADDRESS:-5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty}
-      INVITER_SIGNER_SURI: ${INVITE_INVITER_SIGNER_SURI:-//Bob}
+      INVITER_SIGNER_SURI: ${INVITE_INVITER_SIGNER_SURI:-}
       POOL_DIMS: ${POOL_DIMS:-Game,ProofOfInk}
       POOL_TARGET_SIZE: ${POOL_TARGET_SIZE:-10000}
       POOL_BATCH_MAX: ${POOL_BATCH_MAX:-100}
@@ -488,18 +501,19 @@ services:
       # rather than silently ignored. The secret and algorithm MUST match the
       # relay's `--use-auth-secret` configuration; rotate relay and issuer
       # together. ICE_SERVERS is what the relay answers on.
-      # The dev defaults are the ones documented in .env.example: a published
-      # placeholder secret that authenticates against no real relay, and a
-      # loopback ICE server. Both are overridden from .env in any deployment.
-      TURN_SECRET: ${TURN_SECRET:-ZGV2LW9ubHktdHVybi1zZWNyZXQtY2hhbmdlLW1l}
+      # TURN_SECRET has no default (base64; generate with
+      # `openssl rand -base64 32`), and the previously published placeholders are
+      # refused at boot. The ICE server default is loopback, overridden from
+      # .env in any deployment.
+      TURN_SECRET: ${TURN_SECRET:-}
       TURN_AUTH_ALGORITHM: ${TURN_AUTH_ALGORITHM:-SHA1}
       TURN_REALM: ${TURN_REALM:-dub.local}
       ICE_SERVERS: ${ICE_SERVERS:-turn:127.0.0.1:3478?transport=udp}
-      # Verifies device-attestation JWTs. Dev default = the public half of
-      # device-attestation-api's dev JWT_ED25519_SECRET above; in prod prefer
-      # JWT_JWKS_JSON from device-attestation's /.well-known/jwks.json.
+      # Verifies device-attestation JWTs: the public half of
+      # device-attestation-api's JWT_ED25519_SECRET above. No default; in prod
+      # prefer JWT_JWKS_JSON from device-attestation's /.well-known/jwks.json.
       JWT_JWKS_JSON: ${JWT_JWKS_JSON:-}
-      JWT_ED25519_PUBLIC_KEY: ${JWT_ED25519_PUBLIC_KEY:-0x8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c}
+      JWT_ED25519_PUBLIC_KEY: ${JWT_ED25519_PUBLIC_KEY:-}
       TURN_RATE_LIMIT: ${TURN_RATE_LIMIT:-30}
       TURN_RATE_LIMIT_WINDOW_SECS: ${TURN_RATE_LIMIT_WINDOW_SECS:-60}
       # Proof-authorized issuance (POST /api/v1/turn/issue-with-proof).
@@ -546,10 +560,11 @@ services:
     restart: unless-stopped
     environment:
       BIND_ADDR: 0.0.0.0:8080
-      # Verifies device-attestation JWTs. Dev default = the public half of
-      # device-attestation-api's dev JWT_ED25519_SECRET above; in prod prefer JWT_JWKS_JSON.
+      # Verifies device-attestation JWTs: the public half of
+      # device-attestation-api's JWT_ED25519_SECRET above. No default; in prod
+      # prefer JWT_JWKS_JSON.
       JWT_JWKS_JSON: ${JWT_JWKS_JSON:-}
-      JWT_ED25519_PUBLIC_KEY: ${JWT_ED25519_PUBLIC_KEY:-0x8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c}
+      JWT_ED25519_PUBLIC_KEY: ${JWT_ED25519_PUBLIC_KEY:-}
       NOTIFY_RATE_LIMIT: ${NOTIFY_RATE_LIMIT:-60}
       NOTIFY_RATE_LIMIT_WINDOW_SECS: ${NOTIFY_RATE_LIMIT_WINDOW_SECS:-60}
       # APNs: point APNS_KEY_FILE at your .p8 (see the volume); unset -> stub.
