@@ -1435,9 +1435,10 @@ mod tests {
 
     #[test]
     fn only_a_signing_failure_sets_the_hold() {
-        let signing: anyhow::Error =
-            chain_client::CreateSignedError::Signer(chain_client::SignError::new("kms timed out"))
-                .into();
+        let signing: anyhow::Error = chain_client::CreateSignedError::Signer(
+            chain_client::SignError::for_tests("kms timed out"),
+        )
+        .into();
         let others: [anyhow::Error; 2] = [
             subxt::error::ExtrinsicError::UnexpectedEndOfTransactionStatusStream.into(),
             anyhow::anyhow!("reading the current block failed"),

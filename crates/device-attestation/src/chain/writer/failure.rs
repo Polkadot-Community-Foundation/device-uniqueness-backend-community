@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn a_signing_failure_is_read_from_its_type() {
-        let refused = SignError::new("kms quota exhausted");
+        let refused = SignError::for_tests("kms quota exhausted");
         let signing: [anyhow::Error; 3] = [
             CreateSignedError::Signer(refused.clone()).into(),
             anyhow::Error::new(CreateSignedError::Signer(refused.clone())).context("dotns batch"),

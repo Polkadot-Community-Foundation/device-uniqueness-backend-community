@@ -10,9 +10,9 @@ use subxt::utils::{AccountId32, MultiSignature};
 
 use crate::kms::{is_key_version_name, KmsSigner};
 
-/// Text every [`SignError`] starts with, so a caller that only sees an error's
-/// message (a row's recorded failure reason) can tell a signing failure from
-/// a verdict on the transaction.
+/// Text every [`SignError`] starts with, so an operator reading a row's
+/// recorded failure reason can tell a signing failure from a verdict on the
+/// transaction. Code tells them apart by type, never by this text.
 pub const SIGNER_UNAVAILABLE: &str = "chain signer unavailable";
 
 /// A signature could not be produced. Nothing was signed that the caller can
@@ -30,7 +30,7 @@ pub struct SignError {
 impl SignError {
     /// A failure that will not pass by itself: a refusal, a missing key, an
     /// answer that cannot be trusted.
-    pub fn new(why: &'static str) -> Self {
+    pub(crate) fn new(why: &'static str) -> Self {
         Self {
             why,
             transient: false,
@@ -38,7 +38,7 @@ impl SignError {
     }
 
     /// A failure likely to pass: unreachable, timed out, throttled, 5xx.
-    pub fn transient(why: &'static str) -> Self {
+    pub(crate) fn transient(why: &'static str) -> Self {
         Self {
             why,
             transient: true,
@@ -48,6 +48,14 @@ impl SignError {
     /// Whether retrying soon is likely to help.
     pub fn is_transient(&self) -> bool {
         self.transient
+    }
+
+    /// A signing failure for other crates' tests of how they handle one.
+    /// Outside tests only a signer produces it, since callers treat it as
+    /// never a verdict on what they were signing.
+    #[cfg(feature = "test-util")]
+    pub fn for_tests(why: &'static str) -> Self {
+        Self::new(why)
     }
 }
 
