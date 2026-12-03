@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use super::dotns::{mark, sign, Dotns, Signed, DOTNS_TX_MORTALITY_BLOCKS};
-use super::engine::{Cx, Drain, FINALIZE_TIMEOUT};
+use super::engine::{Cx, Drain, FINALIZE_TIMEOUT, SIGNING_BACKOFF_SECS};
 use super::error::{Op, WriterError};
 use super::events::{verdict, Verdict};
 use super::failure::{self, Failure, Refusal, Refused};
@@ -31,6 +31,12 @@ use super::link::Link as _;
 use crate::chain::asset_hub::{AssetHub, RawEvents};
 use crate::chain::outbox::{self, DotnsInFlight, Fenced, Reservation};
 use crate::chain::registry::{Claim, NameRegistry as _};
+
+/// How long new broadcasts wait after the chain signer could not sign: as long
+/// as the rows it could not sign are deferred, so the signer is asked again
+/// once, by whichever due batch the lane claims when the hold ends.
+const SIGNING_HOLD: Duration = Duration::from_secs(SIGNING_BACKOFF_SECS.unsigned_abs());
+const _: () = assert!(SIGNING_BACKOFF_SECS > 0);
 
 /// How long a broadcast waits for the pool's first answer before treating the
 /// transaction as of unknown fate.
@@ -119,6 +125,12 @@ pub(super) struct Pipeline {
     unreadable: HashMap<H256, u32>,
     /// Whether a `SUBMITTING` row from before the pipelined lane is unreleased.
     legacy_waiting: bool,
+    /// Until when new broadcasts wait after the chain signer could not sign.
+    /// Rows it could not sign are deferred, so without a hold the next pass
+    /// claims the next batch and asks the signer again at once: during a
+    /// Cloud KMS outage or quota exhaustion that is one signing call per
+    /// batch, back to back. Kept across restarts for the same reason.
+    signing_hold_until: Option<Instant>,
 }
 
 impl Default for Pipeline {
@@ -148,6 +160,7 @@ impl Pipeline {
             bodies: BTreeMap::new(),
             unreadable: HashMap::new(),
             legacy_waiting: false,
+            signing_hold_until: None,
         }
     }
 
@@ -256,6 +269,16 @@ pub(super) async fn pass(drain: &mut Drain<Dotns>, cx: &Cx<'_>) -> Result<bool, 
     Ok(false)
 }
 
+/// Hold new broadcasts for [`SIGNING_HOLD`] when `e`, a failure to build a
+/// transaction, is the chain signer failing to sign. Says whether it was.
+fn hold_if_signing(pipe: &mut Pipeline, e: &anyhow::Error) -> bool {
+    let signing = Failure::of(e).is_signing();
+    if signing {
+        pipe.signing_hold_until = Some(Instant::now() + SIGNING_HOLD);
+    }
+    signing
+}
+
 /// Why new broadcasts wait this pass, if they do, of the reasons that need no
 /// chain read.
 fn hold(drain: &Drain<Dotns>) -> Option<&'static str> {
@@ -265,6 +288,12 @@ fn hold(drain: &Drain<Dotns>) -> Option<&'static str> {
     }
     if pipe.legacy_waiting {
         return Some("waiting for rows from before the pipelined lane to be released");
+    }
+    if pipe
+        .signing_hold_until
+        .is_some_and(|until| Instant::now() < until)
+    {
+        return Some("the chain signer could not sign");
     }
     if let Some(interval) = pipe.settle_interval {
         if pipe.last_idle.elapsed() > interval * 2 {
@@ -399,7 +428,7 @@ async fn broadcast(
         Err(e) => {
             drain.nonce = None;
             let reason = format!("signing failed: {e:#}");
-            if failure::Failure::of(&e).is_signing() {
+            if hold_if_signing(&mut drain.pipe, &e) {
                 return drain.defer_unsigned(cx, rows, &reason).await;
             }
             return drain.retry_batch(cx, rows, &reason, false).await;
@@ -1402,6 +1431,49 @@ mod tests {
             None,
             "the next probe goes out once the wait is over"
         );
+    }
+
+    #[test]
+    fn only_a_signing_failure_sets_the_hold() {
+        let signing: anyhow::Error =
+            chain_client::CreateSignedError::Signer(chain_client::SignError::new("kms timed out"))
+                .into();
+        let others: [anyhow::Error; 2] = [
+            subxt::error::ExtrinsicError::UnexpectedEndOfTransactionStatusStream.into(),
+            anyhow::anyhow!("reading the current block failed"),
+        ];
+        for e in &others {
+            let mut pipe = Pipeline::new(4, Duration::from_secs(2), None);
+            assert!(!hold_if_signing(&mut pipe, e), "{e:#}");
+            assert_eq!(pipe.signing_hold_until, None, "{e:#}");
+        }
+        let mut pipe = Pipeline::new(4, Duration::from_secs(2), None);
+        let before = Instant::now();
+        assert!(hold_if_signing(&mut pipe, &signing));
+        let until = pipe
+            .signing_hold_until
+            .expect("a signing failure sets the hold");
+        assert!(until >= before + SIGNING_HOLD && until <= Instant::now() + SIGNING_HOLD);
+    }
+
+    #[test]
+    fn a_signing_failure_holds_new_broadcasts_for_the_signing_backoff() {
+        let link = super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32]);
+        let mut drain: Drain<Dotns> = Drain::new(3, link);
+        drain.pipe = Pipeline::new(4, Duration::from_secs(2), None);
+        assert_eq!(hold(&drain), None);
+
+        drain.pipe.signing_hold_until = Some(Instant::now() + SIGNING_HOLD);
+        assert_eq!(hold(&drain), Some("the chain signer could not sign"));
+        drain.pipe.reset();
+        assert_eq!(
+            hold(&drain),
+            Some("the chain signer could not sign"),
+            "a restart does not lift the hold"
+        );
+
+        drain.pipe.signing_hold_until = Instant::now().checked_sub(Duration::from_secs(1));
+        assert_eq!(hold(&drain), None, "the next broadcast probes the signer");
     }
 
     #[tokio::test]

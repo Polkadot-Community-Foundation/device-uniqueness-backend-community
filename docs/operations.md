@@ -523,10 +523,15 @@ change.
 - **A signing failure submits nothing.** A timeout, a quota refusal, a denied
   identity or a signature that does not verify against the key all fail
   before the row is marked `SUBMITTING`, with a `chain signer unavailable
-  (…)` reason. The row is deferred for 15 s and retried without spending an
+  (…)` reason (`signing failed: chain signer unavailable (…)` on the dotNS
+  lane). The row is deferred for 15 s and retried without spending an
   attempt, like a signer that cannot pay, single row or whole batch alike; a
   batch's size is left alone, since nothing about the batch failed. The nonce
-  read for it is not consumed, so the next pass reads it again. The invite
+  read for it is not consumed, so the next pass reads it again. The dotNS
+  lane also holds new broadcasts for those 15 s, so an outage costs about one
+  signing request per 15 s there rather than one per batch (settlement signs
+  on its own interval); the People lane waits its poll interval between
+  passes that settle nothing. The invite
   pool's batch fails before any ticket is stored and the next interval tries
   again. The detail is in the process log, and each deferred row counts on
   `dub_chain_signing_failed_total{lane}`: alert when it keeps rising, since a
@@ -926,7 +931,8 @@ window can be paid after settlement has run.
 The lane holds new broadcasts, logging why at debug level, while: the window is
 full; finality lags over 32 blocks; settlement has waited over twice its
 interval; rows written by a writer from before this change are not yet released
-(once, after the deploy); or the breaker is open.
+(once, after the deploy); the breaker is open; or the chain signer failed to
+sign in the last 15 s.
 
 Watch:
 
