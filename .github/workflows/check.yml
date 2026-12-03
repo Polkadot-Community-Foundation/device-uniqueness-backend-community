@@ -11,6 +11,10 @@ on:
         required: false
         type: string
 
+# The jobs use the token only to check out the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
