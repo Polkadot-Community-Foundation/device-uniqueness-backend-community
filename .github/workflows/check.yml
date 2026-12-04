@@ -11,6 +11,10 @@ on:
         required: false
         type: string
 
+# The jobs use the token only to check out the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -48,9 +52,13 @@ jobs:
       - name: compose configuration boundaries
         run: scripts/verify_compose_boundaries.sh
 
+      # Only a push to main saves the cache. Pull requests and callers that
+      # check out another ref (release tags, lane builds) restore it but never
+      # write it, so code that is not on main cannot seed main's cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.network }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: role split
         run: scripts/verify_role_split.sh
@@ -76,6 +84,8 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: database integration tests
         run: scripts/run_live_suites.sh db cargo test
 
