@@ -59,6 +59,13 @@ client-ip = "0.2.1"
 # (a second HTTP stack) stay off.
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 
+# jsonwebtoken needs exactly one crypto backend, chosen here once for every
+# crate (enabling both makes it panic on first use). `aws_lc_rs` keeps RSA and
+# ECDSA signing constant-time; the `rust_crypto` backend would pull in
+# crypto-bigint 0.5 (RUSTSEC-2026-0387) and sign RS256 with `rsa` 0.9
+# (RUSTSEC-2023-0071).
+jsonwebtoken = { version = "10.3.0", features = ["aws_lc_rs"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
