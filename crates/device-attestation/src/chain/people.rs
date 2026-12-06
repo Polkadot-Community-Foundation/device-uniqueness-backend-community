@@ -111,12 +111,16 @@ fn decode_queue_len(bytes: &[u8]) -> anyhow::Result<u32> {
 pub struct PeopleChain {
     client: OnlineClient<PeopleConfig>,
     rpc: LegacyRpcMethods<RpcConfigFor<PeopleConfig>>,
+    _driver: Option<chain_client::BackendDriver>,
 }
 
 impl PeopleChain {
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        let (client, rpc) = chain_client::connect_with_rpc(url).await?;
-        let self_ = Self::from_parts(client, rpc);
+        let connection = chain_client::connect_with_rpc(url).await?;
+        let self_ = Self {
+            _driver: Some(connection.driver),
+            ..Self::from_parts(connection.client, connection.rpc)
+        };
         self_.check_attest_shape().await?;
         Ok(self_)
     }
@@ -157,6 +161,7 @@ impl PeopleChain {
         Self {
             client,
             rpc: LegacyRpcMethods::new(rpc),
+            _driver: None,
         }
     }
 
