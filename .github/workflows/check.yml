@@ -10,14 +10,6 @@ on:
         description: The ref to check out. Defaults to the caller's ref.
         required: false
         type: string
-      skip_advisories:
-        description: >-
-          Skip cargo-deny's advisories check (bans, licenses and sources still
-          run). Honoured only on refs/heads/production; pull_request and push
-          runs never set it.
-        required: false
-        type: boolean
-        default: false
 
 concurrency:
   group: check-${{ github.workflow }}-${{ github.ref }}
@@ -96,8 +88,4 @@ jobs:
           fetch-depth: 0
       - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
         with:
-          command: check bans licenses sources
-      - if: ${{ !cancelled() && !(inputs.skip_advisories && github.ref == 'refs/heads/production') }}
-        uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2.1.3
-        with:
-          command: check advisories
+          command: check
