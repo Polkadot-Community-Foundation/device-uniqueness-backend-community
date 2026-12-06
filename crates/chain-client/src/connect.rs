@@ -223,7 +223,7 @@ mod tests {
     use std::time::Duration;
 
     use anyhow::Context as _;
-    use jsonrpsee_core::server::RpcModule;
+    use jsonrpsee_core::server::{RpcModule, SubscriptionMessage};
     use jsonrpsee_server::{ServerBuilder, ServerHandle};
     use subxt_rpcs::rpc_params;
 
@@ -292,6 +292,55 @@ mod tests {
                 matches!(outcome, Err(ConnectError::Client { .. })),
                 "dial {attempt} should reach the server and fail building the client",
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dropped_client_closes_its_connection() -> anyhow::Result<()> {
+        let server = ServerBuilder::default()
+            .max_connections(1)
+            .build(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await?;
+        let url = format!("ws://{}", server.local_addr()?);
+        let mut module = RpcModule::new(());
+        module.register_method(
+            "rpc_methods",
+            |_, _, _| serde_json::json!({ "methods": ["chainHead_v1_follow"] }),
+        )?;
+        module.register_method("chainSpec_v1_genesisHash", |_, _, _| {
+            format!("0x{}", "11".repeat(32))
+        })?;
+        // Hands out a finalized block and then holds the subscription open, as
+        // a live node does, so the client builds and its follow driver runs.
+        module.register_subscription(
+            "chainHead_v1_follow",
+            "chainHead_v1_followEvent",
+            "chainHead_v1_unfollow",
+            |_, pending, _, _| async move {
+                let Ok(sink) = pending.accept().await else {
+                    return;
+                };
+                let initialized = serde_json::json!({
+                    "event": "initialized",
+                    "finalizedBlockHashes": [format!("0x{}", "22".repeat(32))],
+                });
+                if let Ok(message) = SubscriptionMessage::from_json(&initialized) {
+                    let _ = sink.send(message).await;
+                }
+                sink.closed().await;
+            },
+        )?;
+        let _handle = server.start(module);
+
+        for attempt in 0..3 {
+            let connection =
+                tokio::time::timeout(Duration::from_secs(5), connect_asset_hub_with_rpc(&url))
+                    .await
+                    .with_context(|| {
+                        format!("dial {attempt} never got a connection: the earlier one leaked")
+                    })??;
+            drop(connection);
         }
         Ok(())
     }
