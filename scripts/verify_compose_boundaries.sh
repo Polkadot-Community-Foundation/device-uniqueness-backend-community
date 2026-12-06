@@ -110,15 +110,19 @@ done
 # not optional, so a writer without ASSET_HUB_RPC_URL aborts at boot rather than
 # running half a registration. device-attestation-api reads LiteLabelOwner for
 # availability and the intake's digit choice, and never submits; it holds no
-# signer. ATTESTER_ACCOUNT names the authority on both chains and the writer
-# derives proxying from it, so the two must be one value. device-attestation-api
-# needs it too, since it serves GET /api/v1/attester. No other service opens an
-# Asset Hub connection.
+# signer. username-indexer projects DotnsGateway::AccountNames, its only source
+# since the People runtime stopped keeping usernames, and reads nothing from
+# People, so it gets no PEOPLE_RPC_URL to drift. ATTESTER_ACCOUNT names the
+# authority on both chains and the writer derives proxying from it, so the two
+# must be one value. device-attestation-api needs it too, since it serves
+# GET /api/v1/attester. No other service opens an Asset Hub connection.
 require_key device-attestation-chain-writer ASSET_HUB_RPC_URL
 require_key device-attestation-api ASSET_HUB_RPC_URL
+require_key username-indexer ASSET_HUB_RPC_URL
+forbid_key username-indexer PEOPLE_RPC_URL
 require_key device-attestation-chain-writer ATTESTER_ACCOUNT
 require_key device-attestation-api ATTESTER_ACCOUNT
-for service in registration-queue username-indexer \
+for service in registration-queue \
                invite-tickets-api invite-tickets-pool turn-api \
                notify-relay; do
   forbid_key "$service" ASSET_HUB_RPC_URL
@@ -331,5 +335,39 @@ fi
     done
   done
 )
+
+# No committed fallbacks. These keys must reach a service only as a bare
+# pass-through, `KEY: ${KEY:-}`, so an environment that forgot to set one fails
+# at boot naming it instead of running on a value printed in this repository.
+# Checked on the RAW files: the rendered form cannot tell a default from a value
+# the operator set.
+#   - signing secrets and verify keys: a published value lets anyone mint
+#     tokens every service accepts, sign chain transactions as a dev account,
+#     or mint TURN credentials;
+#   - chain endpoints: a default silently points an unconfigured environment at
+#     a public network, and the two must always name the same one.
+# `CONTAINER_KEY=SOURCE_VAR` names a key interpolated from a differently named
+# host variable (`CONTAINER_KEY: ${SOURCE_VAR:-}`).
+NO_DEFAULT_KEYS=(
+  JWT_ED25519_SECRET
+  JWT_ED25519_PUBLIC_KEY
+  TURN_SECRET
+  CHAIN_WRITER_SIGNER_SURI
+  INVITER_SIGNER_SURI=INVITE_INVITER_SIGNER_SURI
+  PEOPLE_RPC_URL
+  ASSET_HUB_RPC_URL
+)
+for file in docker-compose.yml docker-compose.debug.yml; do
+  for entry in "${NO_DEFAULT_KEYS[@]}"; do
+    key="${entry%%=*}"
+    source_var="${entry#*=}"
+    bad="$(grep -nE "^[[:space:]]+${key}:" "$file" | grep -vE "^[0-9]+:[[:space:]]+${key}: \\$\\{${source_var}:-\\}[[:space:]]*(#.*)?$" || true)"
+    if [ -n "$bad" ]; then
+      echo "$file: $key must be passed through with no default (\`$key: \${$source_var:-}\`), got:" >&2
+      echo "$bad" >&2
+      exit 1
+    fi
+  done
+done
 
 echo "compose configuration boundaries: ok"

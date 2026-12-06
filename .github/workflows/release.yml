@@ -91,6 +91,7 @@ jobs:
           docker buildx build --target binaries \
             --platform ${{ matrix.target.platform }} \
             --build-arg DUB_NETWORK=${{ matrix.network }} \
+            --build-arg DUB_GIT_COMMIT="$(git rev-parse HEAD)" \
             --output "type=local,dest=${{ runner.temp }}/bin" .
 
       - name: Package the binary
@@ -134,7 +135,7 @@ jobs:
       - name: Build the release binary
         env:
           DUB_NETWORK: ${{ matrix.network }}
-        run: cargo build --locked --release -p dub
+        run: DUB_GIT_COMMIT="$(git rev-parse HEAD)" cargo build --locked --release -p dub
       - name: Package the binary
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -257,7 +258,12 @@ jobs:
               endpoints+=(-e "s|^PEOPLE_RPC_URL=.*|PEOPLE_RPC_URL=$people_rpc|")
               endpoints+=(-e "s|^ASSET_HUB_RPC_URL=.*|ASSET_HUB_RPC_URL=$asset_hub_rpc|")
             fi
+            # The dev signer SURIs (//Alice, //Bob) stay in the repo's
+            # .env.example for local use; a bundle is for operators, so they
+            # ship blank and the writer and invite pool refuse to boot until set.
             sed -e "s|^DUB_NETWORK=.*|DUB_NETWORK=$network|" \
+                -e "s|^CHAIN_WRITER_SIGNER_SURI=.*|CHAIN_WRITER_SIGNER_SURI=|" \
+                -e "s|^INVITE_INVITER_SIGNER_SURI=.*|INVITE_INVITER_SIGNER_SURI=|" \
                 -e "s|^COMPOSE_PROFILES=.*|COMPOSE_PROFILES=$profiles|" \
                 "${endpoints[@]}" \
                 .env.example > "$out/.env.example"
@@ -303,6 +309,23 @@ jobs:
             # The edits above are textual; this proves the result is still a
             # valid compose file rather than something the substitutions mangled.
             docker compose -f "$out/docker-compose.yml" config -q
+
+            # No signing secret, verify key or chain endpoint may ship with a
+            # usable value: an operator running `cp .env.example .env` must be
+            # stopped at boot, not handed the published dev JWT seed or TURN
+            # secret. The binaries refuse these values too; this keeps them out
+            # of the artifact in the first place.
+            for key in JWT_ED25519_SECRET JWT_ED25519_PUBLIC_KEY TURN_SECRET \
+                       CHAIN_WRITER_SIGNER_SURI INVITE_INVITER_SIGNER_SURI; do
+              if grep -E "^${key}=." "$out/.env.example"; then
+                echo "::error::the $network bundle's .env.example ships a value for $key"
+                exit 1
+              fi
+            done
+            if grep -rniE '0x(01){32}|8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c|ZGV2LW9ubHktdHVybi1zZWNyZXQtY2hhbmdlLW1l|QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=' "$out"; then
+              echo "::error::the $network bundle carries a published development secret"
+              exit 1
+            fi
 
             tar -C "$out" -czf "dub-compose-$VERSION-$network.tar.gz" \
               docker-compose.yml .env.example gateway
