@@ -131,18 +131,13 @@ impl PeopleChain {
     /// two is read again per pass, since the runtime can upgrade while we run.
     async fn check_attest_shape(&self) -> anyhow::Result<()> {
         let vendored_call = extract_call_fields(
-            chain_types::metadata_arc(),
+            &chain_types::metadata_arc(),
             PALLET,
             "attest",
             /* vendored= */ true,
         )?;
         let metadata = self.client.at_current_block().await?.metadata();
-        let call = extract_call_fields(
-            metadata.clone(),
-            PALLET,
-            "attest",
-            /* vendored= */ false,
-        )?;
+        let call = extract_call_fields(&metadata, PALLET, "attest", /* vendored= */ false)?;
         check_pallet_call_arg_names(
             vendored_call.fields.as_slice(),
             Pallet::PeopleLite,

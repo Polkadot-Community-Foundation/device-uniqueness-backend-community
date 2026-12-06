@@ -38,7 +38,9 @@ Twelve crates today (plans may add more independently-deployable service crates)
   small topology's `all-in-one`). Process wiring only, no
   domain logic: each role module holds that service's former `main` body and enters the service
   crate through its library `routes()` / `run()`. Also serves `--healthcheck` (a GET on this
-  container's own `/readyz`, so an image needs no `curl`). Adding a role means adding it to
+  container's own `/readyz`, so an image needs no `curl`) and `GET /api/v1/version` (`src/version.rs`,
+  merged onto every HTTP role; it is here, not in `http-common`, so a new `DUB_GIT_COMMIT` recompiles
+  only `dub`). Adding a role means adding it to
   `ROLES` **and** to compose — `scripts/verify_role_split.sh` fails if those disagree. Also holds `src/routes.rs`, **the route table**: the ownership map that
   `gateway/Caddyfile` proxies, in Rust, which `--role all-in-one` serves so a consumer can run the
   whole API with no edge. `all-in-one` is accepted by `--role` but deliberately **absent from
@@ -73,7 +75,7 @@ Each service's boundary, persistence, endpoints, and data-flow invariants are in
   It checks **one** network build (`DUB_NETWORK`, default `testnet`). CI runs it for both, so
   run `DUB_NETWORK=polkadot just check` too when touching anything invite-tickets or
   chain-types.
-- `just test-live-db` (also `just test-live`) — the deterministic Postgres gate: 12 suites / 34 ignored tests against a per-run isolated Compose project. CI runs it after `just check`; run both before declaring done.
+- `just test-live-db` (also `just test-live`) — the deterministic Postgres gate: 13 suites / 46 ignored tests against a per-run isolated Compose project. CI runs it after `just check`; run both before declaring done.
 - `just test-live-chain` — optional Postgres + live People Chain suites; external RPC availability keeps it outside the merge/release gate.
 - `just test-live-providers` — optional credentialed APNs/FCM smokes; runs only the providers configured in the environment and fails if neither is configured.
 - `just coverage-db` — canonical deterministic coverage (offline + Postgres). `just coverage-full` additionally merges the optional live-chain suites.
@@ -86,7 +88,9 @@ Each service's boundary, persistence, endpoints, and data-flow invariants are in
   `docker buildx bake all` builds it from one `cargo build -p dub`. What makes a container a given
   service is its role — compose `command: ["--role", "<svc>"]` — never a different image. The image
   carries `ENTRYPOINT ["dub"]` and **no `CMD`**, so an argument-less container fails loudly instead
-  of defaulting into somebody's service.
+  of defaulting into somebody's service. The build context excludes `.git`, so the commit that
+  `/api/v1/version` reports comes from the `DUB_GIT_COMMIT` build arg; `image.yml` and `release.yml`
+  set it from their checkout, and a build without it reports `commit: null`.
   `scripts/verify_role_split.sh` (in `check.yml`) fails if a compose service names a role
   `dub --list-roles` does not accept, if a role is claimed by more than one or by none, if a
   service name and its role disagree, if the services drift onto different image references, or if a
@@ -117,7 +121,8 @@ Each service's boundary, persistence, endpoints, and data-flow invariants are in
   that section, so this is the only place they are written. The current values are the
   `KNOWN_RUNTIMES` / `VENDORED_VERSION` entries in `crates/chain-types/src/lib.rs`, which move when
   a metadata blob is refreshed.
-- Local stack: `docker network create dub-edge` once, then `docker compose up`
+- `just dev-secrets` — write a fresh JWT seed + public key (and a `TURN_SECRET` under `coturn`) into `.env`, creating it from `.env.example` if missing; also replaces values an older `.env.example` published. `--force` rotates.
+- Local stack: `docker network create dub-edge` once, `just dev-secrets`, then `docker compose up`
   (Postgres + `device-attestation-api` + `device-attestation-chain-writer` + `username-indexer` + its own Postgres).
   All env vars in `.env.example`. Nothing publishes a host port: add
   `-f docker-compose.yml -f docker-compose.debug.yml` to republish them on `127.0.0.1`.
@@ -140,7 +145,8 @@ Each service's boundary, persistence, endpoints, and data-flow invariants are in
 - **Errors:** domain enums via `thiserror` (`ConfigError`, `JwtError`, `InsertError`, …); HTTP maps through `http::error::AppError` (`impl IntoResponse`). `anyhow` only in the bin `main`s, never in library public APIs.
 - **sqlx is runtime-checked** — queries use `sqlx::query(...)` with bound `$n` params; there are **no** `query!`/`query_as!` macros and **no `.sqlx` cache**. Do not add compile-time SQL macros or `cargo sqlx prepare`; deterministic runtime database suites run separately in CI.
 - **Migrations auto-run** via `sqlx::migrate!("./migrations")` in `db::connect` on every boot (advisory-locked, safe across replicas). Don't run them by hand; add schema as new `crates/<service>/migrations/*.sql`.
-- **Config is fail-fast** (`Config::from_env`): required vars (e.g. `DEVICE_ATTESTATION_DATABASE_URL`, `JWT_ED25519_SECRET`, `ATTESTER_ACCOUNT`) have no defaults and abort startup if missing/malformed. Don't add fallbacks for them.
+- **Config is fail-fast** (`Config::from_env`): required vars (e.g. `DEVICE_ATTESTATION_DATABASE_URL`, `JWT_ED25519_SECRET`, `PEOPLE_RPC_URL`, `ASSET_HUB_RPC_URL`, `ATTESTER_ACCOUNT`) have no defaults and abort startup if missing/malformed. Don't add fallbacks for them.
+- **No committed fallback for a secret, verify key or chain endpoint** — not in code, and not in `docker-compose.yml` (pass through as `KEY: ${KEY:-}`; `verify_compose_boundaries.sh` enforces it for the keys in its `NO_DEFAULT_KEYS`). `.env.example` ships the JWT seed, its public key and `TURN_SECRET` blank (`just dev-secrets` fills them); it keeps the dev signer SURIs (`//Alice`, `//Bob`) and chain endpoints for local use, and `release.yml` blanks the SURIs in the release bundle. Values once published as dev defaults are refused at boot by `http_common::config::reject_dev_secret`; if you ever publish another, add it to that denylist and to `$devSecrets` in `helm/templates/_helpers.tpl`. Test fixtures use their own values (e.g. `[7u8; 32]`), never the old dev seed.
 - **Per-service config keys are namespaced.** The database URLs are `DEVICE_ATTESTATION_` / `INDEXER_` / `INVITE_TICKETS_DATABASE_URL` and the rate limits `INVITE_TICKETS_` / `TURN_RATE_LIMIT[_WINDOW_SECS]` — a bare `DATABASE_URL` used to name several different Postgres instances, so `all-in-one` would have wired services to each other's databases. The names these keys used to have — the bare `DATABASE_URL` / `RATE_LIMIT[_WINDOW_SECS]`, and `IDENTITY_DATABASE_URL` for the service that used to be `identity-service` — were read for one release with a deprecation `WARN` and are no longer read at all: an environment setting only an old name fails fast at boot. `verify_compose_boundaries.sh` asserts each credential reaches only its own services and that nothing is left on a bare name. `BIND_ADDR` and `PEOPLE_RPC_URL` stay shared — one listener, one chain.
 - Module layout: `foo.rs` + optional `foo/` children (no new `foo/mod.rs`); short `lib.rs` (docs + lints + `pub mod` + curated re-exports); doc every `pub` item.
 - **Every role starts the same two lines**: `http_common::telemetry::init("<service>")` then `http_common::metrics::spawn("<service>")`, as the first two lines of its `run()`, with its OWN service name — both are process-global and `metrics::spawn` sets `service` as a global label, so hoisting either into `main` would relabel every scrape target. Don't build a subscriber in a role. Logs are aggregated, so prefer structured fields (`tracing::warn!(reservation_id, %error, "…")`) over interpolated message text — the field is queryable, the sentence is not. Don't add the service/environment name as a field: the log shipper labels those.
