@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use chain_client::storage;
+use chain_client::{storage, BackendDriver, Connection};
 use chain_types::AssetHubConfig;
 use subxt::config::RpcConfigFor;
 use subxt::dynamic::{At as _, Value};
@@ -38,12 +38,14 @@ pub struct AssetHub {
     /// life: a governance change to `DotnsGateway::DispatcherAddress` is
     /// picked up on restart.
     dotns: Arc<OnceCell<Contracts>>,
+    /// Owns the connection: the websocket closes when the last clone of this
+    /// client is dropped. `None` for a client built with [`Self::from_parts`].
+    _driver: Option<BackendDriver>,
 }
 
 impl AssetHub {
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        let (client, rpc) = chain_client::connect_asset_hub_with_rpc(url).await?;
-        let this = Self::from_parts(client, rpc);
+        let this = Self::from_connection(chain_client::connect_asset_hub_with_rpc(url).await?);
         this.check_reserve_name_shape()
             .await
             .with_context(|| format!("Asset Hub at {url}"))?;
@@ -54,8 +56,16 @@ impl AssetHub {
     /// [`Self::connect`] makes. For `device-attestation-api`, which reads
     /// `LiteLabelOwner` for availability and never submits.
     pub async fn connect_for_reads(url: &str) -> anyhow::Result<Self> {
-        let (client, rpc) = chain_client::connect_asset_hub_with_rpc(url).await?;
-        Ok(Self::from_parts(client, rpc))
+        Ok(Self::from_connection(
+            chain_client::connect_asset_hub_with_rpc(url).await?,
+        ))
+    }
+
+    fn from_connection(connection: Connection<AssetHubConfig>) -> Self {
+        Self {
+            _driver: Some(connection.driver),
+            ..Self::from_parts(connection.client, connection.rpc)
+        }
     }
 
     /// Wraps an already-constructed online client and the RPC client it was
@@ -65,6 +75,7 @@ impl AssetHub {
             client,
             rpc: LegacyRpcMethods::new(rpc),
             dotns: Arc::new(OnceCell::new()),
+            _driver: None,
         }
     }
 
