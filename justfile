@@ -11,6 +11,12 @@ verify-config:
     scripts/verify_compose_boundaries.sh
     scripts/verify_role_split.sh
 
+# Write a fresh JWT seed and its public key into `.env` (created from
+# `.env.example` if missing). No signing secret ships with a default, and
+# published dev values are refused at boot. `just dev-secrets --force` rotates.
+dev-secrets *ARGS:
+    scripts/dev_secrets.sh {{ARGS}}
+
 fmt:
     cargo fmt --all
 
@@ -23,7 +29,7 @@ lint:
 test:
     cargo test --workspace
 
-# Canonical deterministic live gate: 12 suites / 34 ignored tests against three
+# Canonical deterministic live gate: 13 suites / 46 ignored tests against three
 # per-run scratch Postgres containers. CI invokes the same script directly.
 test-live: test-live-db
 
