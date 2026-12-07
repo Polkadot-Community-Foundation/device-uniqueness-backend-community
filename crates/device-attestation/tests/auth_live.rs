@@ -570,7 +570,7 @@ async fn attestation_precheck_reasons_surface_in_hard_mode() {
         c.enforce_auth = true;
         c.ios_package_names = vec!["io.pcf.polkadotapp".to_string()];
         c.android_package_names = vec!["com.example.app".to_string()];
-        c.android_signing_digest_playstore = Some([1u8; 32]);
+        c.android_signing_digests_playstore = Some(vec![[1u8; 32]]);
         c.android_signing_digest_website = Some([2u8; 32]);
     })
     .await;

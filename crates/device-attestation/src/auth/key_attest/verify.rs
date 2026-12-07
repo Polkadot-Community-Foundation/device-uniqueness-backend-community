@@ -121,8 +121,8 @@ pub struct VerifyParams<'a> {
     pub challenge: &'a [u8],
     /// Allow-listed Android package names.
     pub package_names: &'a [String],
-    /// SHA-256 digest of the Play Store signing certificate.
-    pub playstore_digest: &'a [u8; 32],
+    /// SHA-256 digests of the Play Store signing certificates.
+    pub playstore_digests: &'a [[u8; 32]],
     /// SHA-256 digest of the website/vanilla-APK signing certificate.
     pub website_digest: &'a [u8; 32],
     /// Trusted root certificates (DER); production passes [`google_roots_der`].
@@ -296,7 +296,7 @@ fn check_policy(
             description.signing_digests.len()
         )));
     };
-    if signing_digest.as_slice() == params.playstore_digest
+    if params.playstore_digests.iter().any(|p| signing_digest == p)
         || signing_digest.as_slice() == params.website_digest
     {
         Ok(())
@@ -431,7 +431,7 @@ mod tests {
             VerifyParams {
                 challenge: &fixture.challenge,
                 package_names: &fixture.packages,
-                playstore_digest: &self.playstore,
+                playstore_digests: std::slice::from_ref(&self.playstore),
                 website_digest: &self.website,
                 trusted_roots_der: &self.roots,
                 trusted_verified_boot_keys: GRAPHENEOS_VERIFIED_BOOT_KEYS,
@@ -465,6 +465,17 @@ mod tests {
         input.playstore = digest(DEBUG_NIGHTLY_DIGEST);
         input.website = digest(PLAY_STORE_DIGEST);
         verify_chain(&fixture.chain, &input.params(&fixture)).expect("valid chain");
+    }
+
+    #[test]
+    fn a_second_listed_playstore_digest_is_accepted() {
+        let fixture = google_pixel();
+        let mut input = ParamsInput::new();
+        input.website = [0u8; 32];
+        let playstore = [digest(PLAY_STORE_DIGEST), digest(DEBUG_NIGHTLY_DIGEST)];
+        let mut params = input.params(&fixture);
+        params.playstore_digests = &playstore;
+        verify_chain(&fixture.chain, &params).expect("valid chain");
     }
 
     #[test]
@@ -626,7 +637,7 @@ mod tests {
         let params = VerifyParams {
             challenge: &challenge,
             package_names: &packages,
-            playstore_digest: &input.playstore,
+            playstore_digests: std::slice::from_ref(&input.playstore),
             website_digest: &input.website,
             trusted_roots_der: &input.roots,
             trusted_verified_boot_keys: &[],
@@ -705,7 +716,7 @@ mod tests {
         let params = VerifyParams {
             challenge: &challenge,
             package_names: &packages,
-            playstore_digest: &input.playstore,
+            playstore_digests: std::slice::from_ref(&input.playstore),
             website_digest: &input.website,
             trusted_roots_der: &input.roots,
             // Even an explicitly trusted SelfSigned entry must not resurrect a

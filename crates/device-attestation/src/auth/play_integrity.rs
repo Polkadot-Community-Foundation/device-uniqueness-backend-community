@@ -51,7 +51,7 @@ pub struct PolicyParams<'a> {
     pub expected_nonce: &'a [u8; 32],
     pub mode: PlayIntegrityMode,
     pub package_names: &'a [String],
-    pub playstore_digest: &'a [u8; 32],
+    pub playstore_digests: &'a [[u8; 32]],
     pub website_digest: &'a [u8; 32],
 }
 

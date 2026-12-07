@@ -181,8 +181,8 @@ async fn play_integrity_verdict(
         .and_then(|v| v.to_str().ok())
         .ok_or("missing Auth-Payload integrity token")?;
 
-    let (Some(playstore_digest), Some(website_digest)) = (
-        state.config.android_signing_digest_playstore.as_ref(),
+    let (Some(playstore_digests), Some(website_digest)) = (
+        state.config.android_signing_digests_playstore.as_deref(),
         state.config.android_signing_digest_website.as_ref(),
     ) else {
         return Err("android signing digests are not configured".into());
@@ -193,7 +193,7 @@ async fn play_integrity_verdict(
         expected_nonce: &expected_nonce,
         mode: state.config.play_integrity_mode,
         package_names: &state.config.android_package_names,
-        playstore_digest,
+        playstore_digests,
         website_digest,
     };
 
@@ -241,8 +241,8 @@ async fn key_attestation_verdict(
         Err(reason) => return Ok(Err(reason)),
     };
 
-    let (Some(playstore_digest), Some(website_digest)) = (
-        state.config.android_signing_digest_playstore.as_ref(),
+    let (Some(playstore_digests), Some(website_digest)) = (
+        state.config.android_signing_digests_playstore.as_deref(),
         state.config.android_signing_digest_website.as_ref(),
     ) else {
         return Ok(Err("android signing digests are not configured".into()));
@@ -260,7 +260,7 @@ async fn key_attestation_verdict(
     let params = key_attest::verify::VerifyParams {
         challenge,
         package_names: &state.config.android_package_names,
-        playstore_digest,
+        playstore_digests,
         website_digest,
         trusted_roots_der: &key_attest::verify::google_roots_der(),
         trusted_verified_boot_keys: key_attest::verify::GRAPHENEOS_VERIFIED_BOOT_KEYS,

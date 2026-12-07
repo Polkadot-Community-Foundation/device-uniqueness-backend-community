@@ -182,8 +182,8 @@ pub fn verify(
         hasher.finalize().into()
     };
 
-    let (Some(playstore_digest), Some(website_digest)) = (
-        params.config.android_signing_digest_playstore.as_ref(),
+    let (Some(playstore_digests), Some(website_digest)) = (
+        params.config.android_signing_digests_playstore.as_deref(),
         params.config.android_signing_digest_website.as_ref(),
     ) else {
         return Err(EvidenceError::Invalid(
@@ -196,7 +196,7 @@ pub fn verify(
         // account, and deviceId to this claim.
         challenge: &expected_challenge,
         package_names: &params.config.android_package_names,
-        playstore_digest,
+        playstore_digests,
         website_digest,
         trusted_roots_der: &key_attest::verify::google_roots_der(),
         trusted_verified_boot_keys: key_attest::verify::GRAPHENEOS_VERIFIED_BOOT_KEYS,

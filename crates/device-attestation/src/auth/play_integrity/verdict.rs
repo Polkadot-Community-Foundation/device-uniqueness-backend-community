@@ -136,7 +136,11 @@ pub fn validate(
         })
         .unwrap_or_default();
     let matches_expected = |digest: &[u8]| {
-        digest == params.playstore_digest.as_slice() || digest == params.website_digest.as_slice()
+        params
+            .playstore_digests
+            .iter()
+            .any(|p| digest == p.as_slice())
+            || digest == params.website_digest.as_slice()
     };
     if token_digests.is_empty() {
         if !policy.accept_missing_app_integrity {
@@ -177,5 +181,5 @@ pub fn validate(
     Ok(play_distributed
         && token_digests
             .iter()
-            .any(|d| d == params.playstore_digest.as_slice()))
+            .any(|d| params.playstore_digests.iter().any(|p| d == p.as_slice())))
 }
