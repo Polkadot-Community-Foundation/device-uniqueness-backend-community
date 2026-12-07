@@ -115,7 +115,7 @@ fn params<'a>(keys: &'a TestKeys, mode: PlayIntegrityMode) -> VerifyParams<'a> {
             expected_nonce: &EXPECTED_NONCE,
             mode,
             package_names: &[],
-            playstore_digest: &PLAYSTORE_DIGEST,
+            playstore_digests: std::slice::from_ref(&PLAYSTORE_DIGEST),
             website_digest: &WEBSITE_DIGEST,
         },
     }
@@ -155,6 +155,40 @@ fn strict_green_path_classifies_the_store_channel() {
     )
     .expect("valid token");
     assert!(!from_store);
+}
+
+#[test]
+fn a_second_listed_play_digest_is_a_store_install() {
+    let keys = TestKeys::new();
+    let packages = allow_listed();
+    let previous = [0x44u8; 32];
+    let listed = [PLAYSTORE_DIGEST, previous];
+    let mut params = params_with_packages(&keys, PlayIntegrityMode::Strict, &packages);
+    params.policy.playstore_digests = &listed;
+    let token = keys.mint(&payload(&previous));
+    assert!(verify_token(&token, &params).expect("valid token"));
+}
+
+#[test]
+fn unlisted_digest_is_rejected_in_every_mode() {
+    let keys = TestKeys::new();
+    let packages = allow_listed();
+    let listed = [PLAYSTORE_DIGEST, [0x44u8; 32]];
+    let token = keys.mint(&payload(&[0x55u8; 32]));
+    for mode in [
+        PlayIntegrityMode::Strict,
+        PlayIntegrityMode::RelaxedDevice,
+        PlayIntegrityMode::RelaxedAll,
+    ] {
+        let mut params = params_with_packages(&keys, mode, &packages);
+        params.policy.playstore_digests = &listed;
+        match verify_token(&token, &params) {
+            Err(PlayIntegrityError::Rejected(codes)) => {
+                assert_eq!(codes, vec![verdict::APK_FINGERPRINT_MISMATCH], "{mode:?}");
+            }
+            other => panic!("{mode:?}: expected rejection, got {other:?}"),
+        }
+    }
 }
 
 #[test]
