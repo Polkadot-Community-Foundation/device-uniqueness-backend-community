@@ -56,6 +56,8 @@ impl AppState {
         jwt: Jwt,
         config: Config,
     ) -> Self {
+        // Every process serving the attestation routes builds its state here.
+        crate::auth::observe::record_config(&config);
         let limiter = RateLimiter::new(
             RateLimiterConfig::default()
                 .set_window_secs(config.auth_rate_window.as_secs())

@@ -77,14 +77,16 @@ pub async fn register(
     }
 
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    match verify::verify_attestation(
+    let verdict = verify::verify_attestation(
         &attestation,
         &challenge_bytes,
         &key_id,
         &state.config.apple_app_attest_app_ids,
         &verify::apple_root_ca_der(),
         now,
-    ) {
+    );
+    super::observe::record_registration(&verdict);
+    match verdict {
         Ok(attested) => {
             store::upsert(
                 &state.pool,
