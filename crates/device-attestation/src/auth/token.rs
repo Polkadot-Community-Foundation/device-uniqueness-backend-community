@@ -9,6 +9,7 @@ use secrecy::ExposeSecret as _;
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use super::observe::{self, Evidence, Reason, Rejection};
 use super::{
     app_attest, challenge, decode_header, decode_header_fixed, detect_platform, key_attest,
     play_integrity, proof, refresh,
@@ -134,27 +135,46 @@ async fn attestation_verdict(
     client_id: &[u8; 32],
     body: &[u8],
 ) -> AppResult<Result<bool, String>> {
-    if headers.contains_key("auth-ios-package") {
-        return Ok(
+    // Every path ends at the single `record_verdict` below: no early return,
+    // so each attestation on this route is counted exactly once.
+    let (attestation, verdict) = if headers.contains_key("auth-ios-package") {
+        (
+            Evidence::AppAttest,
             ios_attestation_verdict(state, headers, challenge, client_id, body)
-                .await?
-                .map(|()| true),
-        );
-    }
-
-    match headers
-        .get("auth-attestation-type")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some("key-attestation") => key_attestation_verdict(state, challenge, body).await,
-        Some("play-integrity") => {
-            Ok(play_integrity_verdict(state, headers, challenge, client_id, body).await)
+                .await
+                .map(|verdict| verdict.map(|()| true)),
+        )
+    } else {
+        match headers
+            .get("auth-attestation-type")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some("key-attestation") => (
+                Evidence::KeyAttestation,
+                key_attestation_verdict(state, challenge, body).await,
+            ),
+            Some("play-integrity") => (
+                Evidence::PlayIntegrity,
+                Ok(play_integrity_verdict(state, headers, challenge, client_id, body).await),
+            ),
+            Some(other) => (
+                Evidence::Unknown,
+                Ok(Err(Rejection::new(
+                    Reason::UnknownAttestationType,
+                    format!("unknown Auth-Attestation-Type {other:?}"),
+                ))),
+            ),
+            None => (
+                Evidence::Unknown,
+                Ok(Err(Rejection::new(
+                    Reason::NoAttestationEvidence,
+                    "no attestation evidence (no Auth-iOS-Package or Auth-Attestation-Type)",
+                ))),
+            ),
         }
-        Some(other) => Ok(Err(format!("unknown Auth-Attestation-Type {other:?}"))),
-        None => Ok(Err(
-            "no attestation evidence (no Auth-iOS-Package or Auth-Attestation-Type)".into(),
-        )),
-    }
+    };
+    observe::record_verdict(attestation, &verdict);
+    verdict.map(|verdict| verdict.map_err(Rejection::into_message))
 }
 
 async fn play_integrity_verdict(
@@ -163,29 +183,45 @@ async fn play_integrity_verdict(
     challenge: &[u8],
     client_id: &[u8; 32],
     body: &[u8],
-) -> Result<bool, String> {
+) -> Result<bool, Rejection> {
     let package = headers
         .get("auth-android-package")
         .and_then(|v| v.to_str().ok())
-        .ok_or("missing Auth-Android-Package header")?;
+        .ok_or_else(|| {
+            Rejection::new(
+                Reason::MissingPackage,
+                "missing Auth-Android-Package header",
+            )
+        })?;
     if !state
         .config
         .android_package_names
         .iter()
         .any(|p| p == package)
     {
-        return Err(format!("unknown Android package {package}"));
+        return Err(Rejection::new(
+            Reason::UnknownPackage,
+            format!("unknown Android package {package}"),
+        ));
     }
     let integrity_token = headers
         .get("auth-payload")
         .and_then(|v| v.to_str().ok())
-        .ok_or("missing Auth-Payload integrity token")?;
+        .ok_or_else(|| {
+            Rejection::new(
+                Reason::MissingPayload,
+                "missing Auth-Payload integrity token",
+            )
+        })?;
 
     let (Some(playstore_digests), Some(website_digests)) = (
         state.config.android_signing_digests_playstore.as_deref(),
         state.config.android_signing_digests_website.as_deref(),
     ) else {
-        return Err("android signing digests are not configured".into());
+        return Err(Rejection::new(
+            Reason::NotConfigured,
+            "android signing digests are not configured",
+        ));
     };
 
     let expected_nonce = proof::client_data_hash(challenge, client_id, body);
@@ -210,7 +246,7 @@ async fn play_integrity_verdict(
             verification_key_der: verification_key,
             policy,
         };
-        return play_integrity::verify_token(integrity_token, &params).map_err(|e| e.to_string());
+        return play_integrity::verify_token(integrity_token, &params).map_err(Rejection::from);
     }
 
     if let Some(google) = &state.play_integrity_google {
@@ -218,34 +254,39 @@ async fn play_integrity_verdict(
             "play integrity: self-managed keys unset; using the temporary \
              Google decodeIntegrityToken fallback"
         );
-        let payload = google
-            .decode(package, integrity_token)
-            .await
-            .map_err(|e| format!("google decode fallback: {e}"))?;
-        return play_integrity::check_payload(&payload, &policy).map_err(|e| e.to_string());
+        let payload = google.decode(package, integrity_token).await.map_err(|e| {
+            Rejection::new(
+                Reason::GoogleDecodeFailed,
+                format!("google decode fallback: {e}"),
+            )
+        })?;
+        return play_integrity::check_payload(&payload, &policy).map_err(Rejection::from);
     }
 
-    Err(
-        "play integrity is not configured (neither self-managed keys nor GOOGLE_CREDENTIALS)"
-            .into(),
-    )
+    Err(Rejection::new(
+        Reason::NotConfigured,
+        "play integrity is not configured (neither self-managed keys nor GOOGLE_CREDENTIALS)",
+    ))
 }
 
 async fn key_attestation_verdict(
     state: &AppState,
     challenge: &[u8],
     body: &[u8],
-) -> AppResult<Result<bool, String>> {
+) -> AppResult<Result<bool, Rejection>> {
     let chain = match key_attest::chain_from_body(body) {
         Ok(chain) => chain,
-        Err(reason) => return Ok(Err(reason)),
+        Err(reason) => return Ok(Err(Rejection::new(Reason::PayloadMalformed, reason))),
     };
 
     let (Some(playstore_digests), Some(website_digests)) = (
         state.config.android_signing_digests_playstore.as_deref(),
         state.config.android_signing_digests_website.as_deref(),
     ) else {
-        return Ok(Err("android signing digests are not configured".into()));
+        return Ok(Err(Rejection::new(
+            Reason::NotConfigured,
+            "android signing digests are not configured",
+        )));
     };
 
     let revoked_serials = match state.crl.revoked_serials().await {
@@ -254,7 +295,12 @@ async fn key_attestation_verdict(
             tracing::warn!(error = %e, "attestation CRL unavailable (hard mode)");
             return Err(AppError::CrlUnavailable);
         }
-        Err(e) => return Ok(Err(format!("attestation CRL unavailable: {e}"))),
+        Err(e) => {
+            return Ok(Err(Rejection::new(
+                Reason::CrlUnavailable,
+                format!("attestation CRL unavailable: {e}"),
+            )))
+        }
     };
 
     let params = key_attest::verify::VerifyParams {
@@ -269,7 +315,7 @@ async fn key_attestation_verdict(
     };
     Ok(key_attest::verify::verify_chain(&chain, &params)
         .map(|_| false)
-        .map_err(|e| e.to_string()))
+        .map_err(Rejection::from))
 }
 
 async fn ios_attestation_verdict(
@@ -278,26 +324,39 @@ async fn ios_attestation_verdict(
     challenge: &[u8],
     client_id: &[u8; 32],
     body: &[u8],
-) -> AppResult<Result<(), String>> {
+) -> AppResult<Result<(), Rejection>> {
     let Some(package) = headers
         .get("auth-ios-package")
         .and_then(|v| v.to_str().ok())
     else {
-        return Ok(Err(
-            "no iOS package header; platform attestation unavailable".into(),
-        ));
+        return Ok(Err(Rejection::new(
+            Reason::MissingPackage,
+            "no iOS package header; platform attestation unavailable",
+        )));
     };
     if !state.config.ios_package_names.iter().any(|p| p == package) {
-        return Ok(Err(format!("unknown iOS package {package}")));
+        return Ok(Err(Rejection::new(
+            Reason::UnknownPackage,
+            format!("unknown iOS package {package}"),
+        )));
     }
     let Ok(assertion) = decode_header(headers, "auth-payload") else {
-        return Ok(Err("missing or invalid Auth-Payload assertion".into()));
+        return Ok(Err(Rejection::new(
+            Reason::MissingPayload,
+            "missing or invalid Auth-Payload assertion",
+        )));
     };
     let Ok(key_id) = decode_header(headers, "auth-ios-keyid") else {
-        return Ok(Err("missing or invalid Auth-iOS-KeyId".into()));
+        return Ok(Err(Rejection::new(
+            Reason::MissingKeyId,
+            "missing or invalid Auth-iOS-KeyId",
+        )));
     };
     let Some(key) = app_attest::store::find(&state.pool, &key_id).await? else {
-        return Ok(Err("unregistered App Attest key".into()));
+        return Ok(Err(Rejection::new(
+            Reason::UnregisteredKey,
+            "unregistered App Attest key",
+        )));
     };
 
     let client_data_hash = proof::client_data_hash(challenge, client_id, body);
@@ -312,10 +371,13 @@ async fn ios_attestation_verdict(
             if app_attest::store::commit_sign_count(&state.pool, &key_id, next_sign_count).await? {
                 Ok(Ok(()))
             } else {
-                Ok(Err("assertion sign count no longer monotonic".into()))
+                Ok(Err(Rejection::new(
+                    Reason::SignCountNotMonotonic,
+                    "assertion sign count no longer monotonic",
+                )))
             }
         }
-        Err(err) => Ok(Err(err.to_string())),
+        Err(err) => Ok(Err(Rejection::from(err))),
     }
 }
 
