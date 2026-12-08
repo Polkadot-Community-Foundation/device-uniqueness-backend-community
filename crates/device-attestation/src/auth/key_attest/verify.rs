@@ -123,8 +123,8 @@ pub struct VerifyParams<'a> {
     pub package_names: &'a [String],
     /// SHA-256 digests of the Play Store signing certificates.
     pub playstore_digests: &'a [[u8; 32]],
-    /// SHA-256 digest of the website/vanilla-APK signing certificate.
-    pub website_digest: &'a [u8; 32],
+    /// SHA-256 digests of the website/vanilla-APK signing certificates.
+    pub website_digests: &'a [[u8; 32]],
     /// Trusted root certificates (DER); production passes [`google_roots_der`].
     pub trusted_roots_der: &'a [Vec<u8>],
     /// Trusted `SelfSigned` verified-boot key fingerprints (lowercase hex).
@@ -297,7 +297,7 @@ fn check_policy(
         )));
     };
     if params.playstore_digests.iter().any(|p| signing_digest == p)
-        || signing_digest.as_slice() == params.website_digest
+        || params.website_digests.iter().any(|w| signing_digest == w)
     {
         Ok(())
     } else {
@@ -432,7 +432,7 @@ mod tests {
                 challenge: &fixture.challenge,
                 package_names: &fixture.packages,
                 playstore_digests: std::slice::from_ref(&self.playstore),
-                website_digest: &self.website,
+                website_digests: std::slice::from_ref(&self.website),
                 trusted_roots_der: &self.roots,
                 trusted_verified_boot_keys: GRAPHENEOS_VERIFIED_BOOT_KEYS,
                 revoked_serials: &self.revoked,
@@ -476,6 +476,31 @@ mod tests {
         let mut params = input.params(&fixture);
         params.playstore_digests = &playstore;
         verify_chain(&fixture.chain, &params).expect("valid chain");
+    }
+
+    #[test]
+    fn a_second_listed_website_digest_is_accepted() {
+        let fixture = google_pixel();
+        let mut input = ParamsInput::new();
+        input.playstore = [0u8; 32];
+        let website = [[0x44u8; 32], digest(DEBUG_NIGHTLY_DIGEST)];
+        let mut params = input.params(&fixture);
+        params.website_digests = &website;
+        verify_chain(&fixture.chain, &params).expect("valid chain");
+    }
+
+    #[test]
+    fn unlisted_digest_is_rejected_with_website_list() {
+        let fixture = google_pixel();
+        let mut input = ParamsInput::new();
+        input.playstore = [0u8; 32];
+        let website = [[0x44u8; 32], [0x55u8; 32]];
+        let mut params = input.params(&fixture);
+        params.website_digests = &website;
+        assert!(matches!(
+            verify_chain(&fixture.chain, &params),
+            Err(KeyAttestError::SigningDigest(_))
+        ));
     }
 
     #[test]
@@ -638,7 +663,7 @@ mod tests {
             challenge: &challenge,
             package_names: &packages,
             playstore_digests: std::slice::from_ref(&input.playstore),
-            website_digest: &input.website,
+            website_digests: std::slice::from_ref(&input.website),
             trusted_roots_der: &input.roots,
             trusted_verified_boot_keys: &[],
             revoked_serials: &input.revoked,
@@ -717,7 +742,7 @@ mod tests {
             challenge: &challenge,
             package_names: &packages,
             playstore_digests: std::slice::from_ref(&input.playstore),
-            website_digest: &input.website,
+            website_digests: std::slice::from_ref(&input.website),
             trusted_roots_der: &input.roots,
             // Even an explicitly trusted SelfSigned entry must not resurrect a
             // denylisted key: the denylist wins over the allowlist.
