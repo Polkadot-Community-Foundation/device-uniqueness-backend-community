@@ -140,7 +140,10 @@ pub fn validate(
             .playstore_digests
             .iter()
             .any(|p| digest == p.as_slice())
-            || digest == params.website_digest.as_slice()
+            || params
+                .website_digests
+                .iter()
+                .any(|w| digest == w.as_slice())
     };
     if token_digests.is_empty() {
         if !policy.accept_missing_app_integrity {

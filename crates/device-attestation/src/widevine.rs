@@ -182,9 +182,9 @@ pub fn verify(
         hasher.finalize().into()
     };
 
-    let (Some(playstore_digests), Some(website_digest)) = (
+    let (Some(playstore_digests), Some(website_digests)) = (
         params.config.android_signing_digests_playstore.as_deref(),
-        params.config.android_signing_digest_website.as_ref(),
+        params.config.android_signing_digests_website.as_deref(),
     ) else {
         return Err(EvidenceError::Invalid(
             "android signing digests are not configured".to_string(),
@@ -197,7 +197,7 @@ pub fn verify(
         challenge: &expected_challenge,
         package_names: &params.config.android_package_names,
         playstore_digests,
-        website_digest,
+        website_digests,
         trusted_roots_der: &key_attest::verify::google_roots_der(),
         trusted_verified_boot_keys: key_attest::verify::GRAPHENEOS_VERIFIED_BOOT_KEYS,
         revoked_serials: params.revoked_serials,

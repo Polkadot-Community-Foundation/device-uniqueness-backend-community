@@ -52,7 +52,7 @@ pub struct PolicyParams<'a> {
     pub mode: PlayIntegrityMode,
     pub package_names: &'a [String],
     pub playstore_digests: &'a [[u8; 32]],
-    pub website_digest: &'a [u8; 32],
+    pub website_digests: &'a [[u8; 32]],
 }
 
 pub fn verify_token(

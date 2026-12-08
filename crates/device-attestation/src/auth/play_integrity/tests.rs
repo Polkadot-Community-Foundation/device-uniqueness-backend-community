@@ -116,7 +116,7 @@ fn params<'a>(keys: &'a TestKeys, mode: PlayIntegrityMode) -> VerifyParams<'a> {
             mode,
             package_names: &[],
             playstore_digests: std::slice::from_ref(&PLAYSTORE_DIGEST),
-            website_digest: &WEBSITE_DIGEST,
+            website_digests: std::slice::from_ref(&WEBSITE_DIGEST),
         },
     }
 }
@@ -170,10 +170,23 @@ fn a_second_listed_play_digest_is_a_store_install() {
 }
 
 #[test]
+fn a_second_listed_website_digest_is_not_a_store_install() {
+    let keys = TestKeys::new();
+    let packages = allow_listed();
+    let second = [0x44u8; 32];
+    let listed = [WEBSITE_DIGEST, second];
+    let mut params = params_with_packages(&keys, PlayIntegrityMode::Strict, &packages);
+    params.policy.website_digests = &listed;
+    let token = keys.mint(&payload(&second));
+    assert!(!verify_token(&token, &params).expect("valid token"));
+}
+
+#[test]
 fn unlisted_digest_is_rejected_in_every_mode() {
     let keys = TestKeys::new();
     let packages = allow_listed();
     let listed = [PLAYSTORE_DIGEST, [0x44u8; 32]];
+    let website = [WEBSITE_DIGEST, [0x66u8; 32]];
     let token = keys.mint(&payload(&[0x55u8; 32]));
     for mode in [
         PlayIntegrityMode::Strict,
@@ -182,6 +195,7 @@ fn unlisted_digest_is_rejected_in_every_mode() {
     ] {
         let mut params = params_with_packages(&keys, mode, &packages);
         params.policy.playstore_digests = &listed;
+        params.policy.website_digests = &website;
         match verify_token(&token, &params) {
             Err(PlayIntegrityError::Rejected(codes)) => {
                 assert_eq!(codes, vec![verdict::APK_FINGERPRINT_MISMATCH], "{mode:?}");
