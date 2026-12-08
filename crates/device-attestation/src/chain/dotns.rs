@@ -412,8 +412,8 @@ fn outcome_of(result: &Value) -> anyhow::Result<Outcome> {
     }
 }
 
-/// The bytes of a decoded `Vec<u8>`.
-fn bytes_of(value: &Value) -> anyhow::Result<Vec<u8>> {
+/// The bytes of a decoded `Vec<u8>` or `[u8; N]`.
+pub(crate) fn bytes_of(value: &Value) -> anyhow::Result<Vec<u8>> {
     let ValueDef::Composite(composite) = &value.value else {
         bail!("expected bytes, found {value}");
     };
@@ -422,6 +422,22 @@ fn bytes_of(value: &Value) -> anyhow::Result<Vec<u8>> {
         .map(|byte| byte.as_u128().and_then(|byte| u8::try_from(byte).ok()))
         .collect();
     bytes.with_context(|| format!("expected bytes, found {value}"))
+}
+
+/// The bytes of a decoded byte string, through any single-field wrappers
+/// around it, which decode as composites holding one composite: a
+/// `BoundedVec` (People's `Username` is an alias of one), or the `BaseLabel`
+/// newtype around one on Asset Hub.
+pub(crate) fn wrapped_bytes_of(value: &Value) -> anyhow::Result<Vec<u8>> {
+    let mut value = value;
+    while let ValueDef::Composite(composite) = &value.value {
+        let mut fields = composite.values();
+        match (fields.next(), fields.next()) {
+            (Some(inner), None) if matches!(inner.value, ValueDef::Composite(_)) => value = inner,
+            _ => break,
+        }
+    }
+    bytes_of(value)
 }
 
 /// ABI calldata: the selector of `signature`, then the argument words.

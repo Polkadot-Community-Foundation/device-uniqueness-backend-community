@@ -193,6 +193,9 @@ workloads:
       # Most open username claims one JWT subject may hold at once, on any
       # base (in flight, or failed within the last 30 min). 0 disables.
       USERNAME_MAX_OPEN_CLAIMS_PER_SUBJECT: "3"
+      # 0x-hex account ids whose expired dotNS reservation a fresh claim may
+      # re-queue (comma-separated). Empty is off.
+      DOTNS_REPAIR_ACCOUNTS: ""
       JWT_ISSUER: "polkadot-app"
       ANDROID_PACKAGE_NAMES: ""
       ANDROID_SIGNING_DIGEST_PLAYSTORE: ""
@@ -292,6 +295,9 @@ workloads:
       # Most open username claims one JWT subject may hold at once, on any
       # base (in flight, or failed within the last 30 min). 0 disables.
       USERNAME_MAX_OPEN_CLAIMS_PER_SUBJECT: "3"
+      # 0x-hex account ids whose expired dotNS reservation a fresh claim may
+      # re-queue (comma-separated). Empty is off.
+      DOTNS_REPAIR_ACCOUNTS: ""
       IOS_PACKAGE_NAMES: ""
       JWT_ISSUER: "polkadot-app"
       PLAY_INTEGRITY_MODE: "strict"

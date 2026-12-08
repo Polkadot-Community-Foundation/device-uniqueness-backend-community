@@ -58,6 +58,10 @@ impl AppState {
     ) -> Self {
         // Every process serving the attestation routes builds its state here.
         crate::auth::observe::record_config(&config);
+        tracing::info!(
+            accounts = config.dotns_repair_accounts.len(),
+            "dotns repair allowlist loaded"
+        );
         let limiter = RateLimiter::new(
             RateLimiterConfig::default()
                 .set_window_secs(config.auth_rate_window.as_secs())

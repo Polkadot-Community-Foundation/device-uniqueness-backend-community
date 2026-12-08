@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Parity Technologies (UK) Ltd.
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{net::SocketAddr, str::FromStr as _, time::Duration};
+use std::{collections::BTreeSet, net::SocketAddr, str::FromStr as _, time::Duration};
 
 use chain_types::subxt::utils::AccountId32;
 use secrecy::{SecretBox, SecretString};
@@ -64,6 +64,11 @@ pub struct Config {
     pub dotns_intake_freshness_max_age_secs: u32,
     /// Max future skew, in seconds, tolerated on `dotns.signedAt`.
     pub dotns_max_future_skew_secs: u32,
+    /// Accounts (`DOTNS_REPAIR_ACCOUNTS`, raw 32-byte ids) whose claim may
+    /// re-sign the dotNS reservation of the lite username they already hold
+    /// on People (`usernames::register::repair`). Empty, the default, turns
+    /// the repair off.
+    pub dotns_repair_accounts: BTreeSet<[u8; 32]>,
     /// App IDs (`TEAMID.bundle.id`) accepted in App Attest rpIdHash checks.
     /// Required (non-empty) when `auth_enabled` is true.
     pub apple_app_attest_app_ids: Vec<String>,
@@ -255,6 +260,7 @@ impl Config {
             // 30s matches the gateway's default future skew, which governance
             // can raise to 5 min with `set_limits`
             dotns_max_future_skew_secs: parse_var("DOTNS_MAX_FUTURE_SKEW_SECS", "30")?,
+            dotns_repair_accounts: parse_repair_accounts()?,
             apple_app_attest_app_ids,
             ios_package_names,
             android_package_names,
@@ -307,6 +313,7 @@ impl Config {
             max_open_claims_per_subject: std::num::NonZeroU16::new(3),
             dotns_intake_freshness_max_age_secs: 600,
             dotns_max_future_skew_secs: 600,
+            dotns_repair_accounts: BTreeSet::new(),
             apple_app_attest_app_ids: Vec::new(),
             ios_package_names: Vec::new(),
             android_package_names: Vec::new(),
@@ -403,6 +410,49 @@ fn parse_attester_account(raw: &str) -> Result<[u8; 32], ConfigError> {
         reason: format!("expected an SS58 account: {e}"),
     })?;
     Ok(account.0)
+}
+
+/// Parse the optional `DOTNS_REPAIR_ACCOUNTS` list; unset is empty.
+fn parse_repair_accounts() -> Result<BTreeSet<[u8; 32]>, ConfigError> {
+    match std::env::var("DOTNS_REPAIR_ACCOUNTS") {
+        Ok(raw) => decode_repair_accounts(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(BTreeSet::new()),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ConfigError::Invalid {
+            key: "DOTNS_REPAIR_ACCOUNTS",
+            reason: "not valid UTF-8".to_string(),
+        }),
+    }
+}
+
+/// Decode a comma-separated list of `0x`-hex 32-byte account ids, any hex
+/// case, whitespace around entries ignored. Blank is the empty list; a
+/// repeated account counts once. Any other entry that is not exactly `0x` and
+/// 64 hex digits, an empty one included, fails the whole list, so a typo
+/// cannot silently leave an account out.
+fn decode_repair_accounts(raw: &str) -> Result<BTreeSet<[u8; 32]>, ConfigError> {
+    const KEY: &str = "DOTNS_REPAIR_ACCOUNTS";
+    if raw.trim().is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    raw.split(',')
+        .enumerate()
+        .map(|(index, entry)| {
+            let mut account = [0u8; 32];
+            entry
+                .trim()
+                .strip_prefix("0x")
+                .filter(|digits| digits.len() == 64)
+                .and_then(|digits| hex::decode_to_slice(digits, &mut account).ok())
+                .map(|()| account)
+                .ok_or_else(|| ConfigError::Invalid {
+                    key: KEY,
+                    reason: format!(
+                        "entry {} is not a 0x-prefixed 32-byte hex account id",
+                        index + 1
+                    ),
+                })
+        })
+        .collect()
 }
 
 /// Parse an optional comma-separated list of Android signing-certificate
@@ -824,6 +874,52 @@ mod tests {
     }
 
     #[test]
+    fn repair_accounts_decode_a_hex_list_and_refuse_any_malformed_entry() {
+        let (a, b) = ([0xABu8; 32], [0x01u8; 32]);
+        let (hex_a, hex_b) = (hex::encode(a), hex::encode(b));
+
+        assert!(decode_repair_accounts("").unwrap().is_empty(), "empty");
+        assert!(
+            decode_repair_accounts(" \n\t ").unwrap().is_empty(),
+            "blank"
+        );
+        assert_eq!(
+            decode_repair_accounts(&format!("0x{hex_a}")).unwrap(),
+            BTreeSet::from([a])
+        );
+        assert_eq!(
+            decode_repair_accounts(&format!(" 0x{} ,\n0x{hex_b} ", hex_a.to_uppercase())).unwrap(),
+            BTreeSet::from([a, b]),
+            "whitespace around entries and any hex case are accepted"
+        );
+        assert_eq!(
+            decode_repair_accounts(&format!("0x{hex_a},0x{hex_b},0x{hex_a}")).unwrap(),
+            BTreeSet::from([a, b]),
+            "a repeated account counts once"
+        );
+
+        for (bad, position) in [
+            (hex_a.clone(), 1),
+            (format!("0x{hex_a},{hex_b}"), 2),
+            (format!("0X{hex_a}"), 1),
+            (format!("0x{}", &hex_a[..62]), 1),
+            (format!("0x{hex_a}00"), 1),
+            (format!("0x{}zz", &hex_a[..62]), 1),
+            (format!("0x{hex_a},"), 2),
+            (format!("0x{hex_a},,0x{hex_b}"), 2),
+            (",".to_string(), 1),
+            (format!("0x {hex_a}"), 1),
+        ] {
+            let err = decode_repair_accounts(&bad).expect_err(&bad);
+            assert!(
+                matches!(&err, ConfigError::Invalid { key: "DOTNS_REPAIR_ACCOUNTS", reason }
+                    if reason.starts_with(&format!("entry {position} "))),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn play_integrity_decryption_key_wants_32_base64_bytes() {
         use base64::Engine as _;
 
@@ -941,6 +1037,7 @@ mod tests {
             "ANDROID_SIGNING_DIGEST_WEBSITE",
             "PLAY_INTEGRITY_DECRYPTION_KEY",
             "PLAY_INTEGRITY_VERIFICATION_KEY",
+            "DOTNS_REPAIR_ACCOUNTS",
         ];
         let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let clear = || VARS.iter().for_each(|k| std::env::remove_var(k));
@@ -994,6 +1091,30 @@ mod tests {
         assert_eq!(config.attester_account, alice);
         assert!(config.device_check.is_none());
         assert!(config.widevine.is_none());
+        assert!(
+            config.dotns_repair_accounts.is_empty(),
+            "the dotNS repair is off unless DOTNS_REPAIR_ACCOUNTS is set"
+        );
+        std::env::set_var("DOTNS_REPAIR_ACCOUNTS", format!("0x{}", "11".repeat(32)));
+        assert_eq!(
+            Config::from_env()
+                .expect("one repair account")
+                .dotns_repair_accounts,
+            BTreeSet::from([[0x11; 32]])
+        );
+        std::env::set_var("DOTNS_REPAIR_ACCOUNTS", "0x11");
+        let err = Config::from_env().expect_err("malformed repair account");
+        assert!(
+            matches!(
+                err,
+                ConfigError::Invalid {
+                    key: "DOTNS_REPAIR_ACCOUNTS",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        std::env::remove_var("DOTNS_REPAIR_ACCOUNTS");
 
         std::env::set_var(
             "PLAY_INTEGRITY_DECRYPTION_KEY",

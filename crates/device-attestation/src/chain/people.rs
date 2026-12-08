@@ -107,6 +107,17 @@ fn decode_queue_len(bytes: &[u8]) -> anyhow::Result<u32> {
     Ok(len)
 }
 
+/// The part of a `Resources::Consumers` record the dotNS repair compares a
+/// claim against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConsumerRecord {
+    /// The lite username, `base.NN`. `None` when it is not UTF-8, which no
+    /// label the intake allocates is.
+    pub lite_username: Option<String>,
+    /// The identifier (chat) key the consumer registered with.
+    pub identifier_key: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct PeopleChain {
     client: OnlineClient<PeopleConfig>,
@@ -444,6 +455,48 @@ impl PeopleChain {
             .await
             .context("system_accountNextIndex on People Chain")
     }
+
+    /// `account`'s `Resources::Consumers` record at `at`, read by field name,
+    /// so a runtime that reorders, drops or reshapes a field is an error
+    /// rather than someone else's bytes or a missing name.
+    pub(crate) async fn consumer_at(
+        &self,
+        account: [u8; 32],
+        at: &PeopleAt,
+    ) -> anyhow::Result<Option<ConsumerRecord>> {
+        let address =
+            subxt::dynamic::storage::<_, subxt::dynamic::Value>(RESOURCES_PALLET, "Consumers");
+        let Some(record) = at
+            .storage()
+            .try_fetch(address, (AccountId32(account),))
+            .await
+            .context("reading Resources::Consumers")?
+        else {
+            return Ok(None);
+        };
+        consumer_record_of(&record.decode()?).map(Some)
+    }
+}
+
+/// Reads the fields [`ConsumerRecord`] keeps from a decoded consumer record.
+fn consumer_record_of(record: &subxt::dynamic::Value) -> anyhow::Result<ConsumerRecord> {
+    use subxt::dynamic::At as _;
+
+    let identifier_key = crate::chain::dotns::bytes_of(
+        record
+            .at("identifier_key")
+            .context("Resources::Consumers record has no identifier_key")?,
+    )?;
+    let lite_username = String::from_utf8(crate::chain::dotns::wrapped_bytes_of(
+        record
+            .at("lite_username")
+            .context("Resources::Consumers record has no lite_username")?,
+    )?)
+    .ok();
+    Ok(ConsumerRecord {
+        lite_username,
+        identifier_key,
+    })
 }
 
 /// Each claim whose candidate's key is in `present`, as `name -> candidate`.
@@ -551,5 +604,106 @@ mod tests {
             assert_eq!(base.rejects_reservations(), standalone.rejects());
             assert_eq!(base.reservation_queue_full(), standalone.queue_full());
         }
+    }
+
+    #[test]
+    fn a_consumer_record_is_read_by_field_name() {
+        use subxt::dynamic::Value;
+
+        let record = |lite: Option<Value>| {
+            let mut fields = vec![
+                ("identifier_key", Value::from_bytes([5u8; 65])),
+                (
+                    "full_username",
+                    Value::unnamed_variant("None", Vec::<Value>::new()),
+                ),
+            ];
+            fields.extend(lite.map(|lite| ("lite_username", lite)));
+            fields.push(("credibility", Value::unnamed_variant("Lite", [])));
+            Value::named_composite(fields)
+        };
+
+        assert_eq!(
+            consumer_record_of(&record(Some(Value::from_bytes("alicex.07")))).unwrap(),
+            ConsumerRecord {
+                lite_username: Some("alicex.07".to_string()),
+                identifier_key: vec![5; 65],
+            }
+        );
+        assert_eq!(
+            consumer_record_of(&record(Some(Value::unnamed_composite([
+                Value::from_bytes("alicex.07")
+            ]))))
+            .unwrap()
+            .lite_username
+            .as_deref(),
+            Some("alicex.07"),
+            "a bounded or newtype username reads through its wrapper"
+        );
+        assert!(
+            consumer_record_of(&record(None)).is_err(),
+            "a record without a lite username is an error"
+        );
+        assert!(
+            consumer_record_of(&record(Some(Value::unnamed_variant(
+                "Some",
+                [Value::from_bytes("alicex.07")]
+            ))))
+            .is_err(),
+            "a lite username of another shape is an error"
+        );
+        assert_eq!(
+            consumer_record_of(&record(Some(Value::from_bytes([0xff, 0xfe]))))
+                .unwrap()
+                .lite_username,
+            None,
+            "a lite username that is not UTF-8 reads as none"
+        );
+        assert!(
+            consumer_record_of(&Value::named_composite([(
+                "lite_username",
+                Value::from_bytes("alicex.07")
+            )]))
+            .is_err(),
+            "a record without an identifier key is an error"
+        );
+    }
+
+    /// A `Resources::Consumers` value, SCALE-encoded as the chain stores it,
+    /// decoded through the vendored metadata as `consumer_at` decodes it, so
+    /// the wrapper depth of `lite_username` is the runtime's.
+    #[test]
+    fn a_stored_consumer_record_decodes_against_the_vendored_metadata() {
+        use subxt::ext::codec::{Compact, Encode as _};
+        use subxt::ext::scale_decode::DecodeAsType as _;
+
+        let metadata = chain_types::metadata_arc();
+        let value_ty = metadata
+            .pallet_by_name(RESOURCES_PALLET)
+            .and_then(|pallet| pallet.storage())
+            .and_then(|storage| storage.entry_by_name("Consumers"))
+            .expect("the vendored People metadata has Resources::Consumers")
+            .value_ty();
+
+        let label = b"alicex.07";
+        // identifier_key: [u8; 65], full_username: None,
+        // lite_username: compact length + bytes, credibility: Lite (index 0).
+        let mut stored = vec![5u8; 65];
+        stored.push(0);
+        Compact(u32::try_from(label.len()).unwrap()).encode_to(&mut stored);
+        stored.extend_from_slice(label);
+        stored.push(0);
+
+        let mut input = stored.as_slice();
+        let value = subxt::dynamic::Value::decode_as_type(&mut input, value_ty, metadata.types())
+            .expect("the stored bytes are a ConsumerInfo");
+        assert!(input.is_empty(), "the whole value was consumed");
+        assert_eq!(
+            consumer_record_of(&value).unwrap(),
+            ConsumerRecord {
+                lite_username: Some("alicex.07".to_string()),
+                identifier_key: vec![5; 65],
+            }
+        );
     }
 }
