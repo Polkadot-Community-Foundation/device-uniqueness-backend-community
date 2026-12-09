@@ -4,14 +4,13 @@
 use anyhow::Context as _;
 use chain_client::WriterSigner;
 use chain_types::contract::{
-    all_generated, generated_call, generated_storage, Contract, Item, Requirement, PEOPLE_SIGNING,
+    all_checks, storage_key_takes, storage_value_reads_as, Contract, Item, Requirement,
+    ACCOUNT_TYPES, PEOPLE_SIGNING,
 };
-use chain_types::people;
-use chain_types::people::runtime_types::next_people_paseo_runtime::{ProxyType, RuntimeCall};
-use chain_types::people::runtime_types::{indiv_pallet_proof_of_ink, pallet_utility};
 use chain_types::{PeopleConfig, PeopleExtrinsicParamsBuilder};
-use subxt::tx::TransactionStatus;
-use subxt::utils::{AccountId32, MultiAddress};
+use subxt::dynamic::Value;
+use subxt::tx::{DynamicPayload, TransactionStatus};
+use subxt::utils::AccountId32;
 use subxt::OnlineClient;
 
 use crate::tickets::Dim;
@@ -29,54 +28,93 @@ const POOL: Contract = Contract {
             &["real", "force_proxy_type", "call"],
         )),
         Requirement::One(Item::storage("System", "Account", 1)),
+        ACCOUNT_TYPES,
+        BATCH_ENCODES,
         Requirement::One(Item::event("System", "ExtrinsicFailed")),
         Requirement::One(Item::event("Utility", "ItemCompleted")),
         Requirement::One(Item::event("Utility", "ItemFailed")),
         Requirement::One(Item::runtime_api("AccountNonceApi", "account_nonce")),
-        Requirement::Check {
-            name: "generated API",
-            check: |metadata| {
-                let batch = || {
-                    RuntimeCall::Utility(pallet_utility::pallet::Call::force_batch {
-                        calls: vec![],
-                    })
-                };
-                all_generated([
-                    generated_call(metadata, &people::tx().utility().force_batch(vec![])),
-                    generated_call(
-                        metadata,
-                        &people::tx().proxy().proxy(
-                            MultiAddress::Id(AccountId32([0; 32])),
-                            None,
-                            batch(),
-                        ),
-                    ),
-                    generated_storage(metadata, &people::storage().system().account()),
-                ])
-            },
-        },
     ],
 };
 
 /// What minting ProofOfInk tickets relies on: the inviter's quota and the call
-/// that registers a ticket. The call is encoded inside `force_batch`, so the
-/// pool's generated-API check covers its types.
+/// that registers a ticket.
 const PROOF_OF_INK: Contract = Contract {
     chain: "People",
     requirements: &[
         Requirement::One(Item::storage("ProofOfInk", "AvailableInvites", 1)),
         Requirement::One(Item::call("ProofOfInk", "set_invite_ticket", &["ticket"])),
-        Requirement::Check {
-            name: "generated API",
-            check: |metadata| {
-                generated_storage(
-                    metadata,
-                    &people::storage().proof_of_ink().available_invites(),
-                )
-            },
-        },
+        PROOF_OF_INK_TYPES,
     ],
 };
+
+// The types the pool reads and encodes these items with. An item the runtime
+// lacks passes here: the item itself reports it.
+
+/// An account, as the checks below encode one.
+const SAMPLE_ACCOUNT: AccountId32 = AccountId32([0; 32]);
+
+/// The batch [`ticket_batch_tx`] builds encodes against the live calls: a
+/// `Utility.force_batch`, alone or wrapped in `Proxy.proxy` for an account with
+/// `force_proxy_type` `Some(Any)`. Checked empty: [`PROOF_OF_INK_TYPES`] checks
+/// the calls it carries.
+const BATCH_ENCODES: Requirement = Requirement::Check {
+    name: "ticket batch encoding",
+    check: |metadata| {
+        let has = |pallet| metadata.pallet_by_name(pallet).is_some();
+        let direct =
+            has("Utility").then(|| encodes(metadata, &ticket_batch_tx(&[], Dim::ProofOfInk, None)));
+        let proxied = (has("Utility") && has("Proxy")).then(|| {
+            encodes(
+                metadata,
+                &ticket_batch_tx(&[], Dim::ProofOfInk, Some(&SAMPLE_ACCOUNT)),
+            )
+        });
+        all_checks(direct.into_iter().chain(proxied))
+    },
+};
+
+/// `ProofOfInk::AvailableInvites` is keyed by account and read as a `u32`, and
+/// a batch of `set_invite_ticket` calls for an account encodes.
+const PROOF_OF_INK_TYPES: Requirement = Requirement::Check {
+    name: "ProofOfInk types",
+    check: |metadata| {
+        let has = |pallet| metadata.pallet_by_name(pallet).is_some();
+        let ticket = (has("ProofOfInk") && has("Utility")).then(|| {
+            encodes(
+                metadata,
+                &ticket_batch_tx(&[SAMPLE_ACCOUNT], Dim::ProofOfInk, None),
+            )
+        });
+        all_checks(
+            [
+                storage_key_takes(metadata, "ProofOfInk", "AvailableInvites", &SAMPLE_ACCOUNT),
+                storage_value_reads_as(metadata, "ProofOfInk", "AvailableInvites", &0_u32),
+            ]
+            .into_iter()
+            .chain(ticket),
+        )
+    },
+};
+
+/// Why `payload` does not encode against `metadata`'s calls.
+fn encodes(metadata: &subxt::Metadata, payload: &DynamicPayload<Vec<Value>>) -> Result<(), String> {
+    subxt::ext::frame_decode::extrinsics::encode_call_data(
+        payload.pallet_name(),
+        payload.call_name(),
+        payload.call_data(),
+        metadata,
+        metadata.types(),
+    )
+    .map(drop)
+    .map_err(|error| {
+        format!(
+            "{}::{} does not encode as the code builds it: {error}",
+            payload.pallet_name(),
+            payload.call_name()
+        )
+    })
+}
 
 /// What the pool relies on in the People runtime when it mints `dims`.
 #[must_use]
@@ -127,7 +165,7 @@ impl PeopleChain {
         let at = self.client.at_current_block().await?;
         let available = match dim {
             Dim::ProofOfInk => {
-                let address = people::storage().proof_of_ink().available_invites();
+                let address = subxt::dynamic::storage::<_, u32>("ProofOfInk", "AvailableInvites");
                 at.storage()
                     .try_fetch(address, (*inviter,))
                     .await?
@@ -142,13 +180,7 @@ impl PeopleChain {
     /// second, independent budget from the invite quota: the quota authorises
     /// the ticket, the balance pays the fee.
     pub async fn free_balance(&self, account: &AccountId32) -> anyhow::Result<u128> {
-        let at = self.client.at_current_block().await?;
-        let address = people::storage().system().account();
-        let info = at.storage().try_fetch(address, (*account,)).await?;
-        match info {
-            Some(value) => Ok(value.decode()?.data.free),
-            None => Ok(0),
-        }
+        chain_client::free_balance(&self.client, account.0).await
     }
 
     /// Sign and submit one `Utility.force_batch` of `set_invite_ticket` calls
@@ -164,33 +196,16 @@ impl PeopleChain {
         signer: &WriterSigner,
         proxy_for: Option<&AccountId32>,
     ) -> anyhow::Result<FinalizedBatch> {
-        let calls: Vec<RuntimeCall> = tickets
-            .iter()
-            .map(|ticket| set_invite_ticket_call(dim, *ticket))
-            .collect();
         // Nonce comes from the chain at sign time: this maintainer submits
         // one extrinsic at a time, so there is no in-flight lane to track.
         let params = PeopleExtrinsicParamsBuilder::new().build();
-        let mut tx_client = self.client.tx().await?;
-
-        // The proxy wrap changes the payload's static type, so sign per branch.
-        let signed = match proxy_for {
-            Some(real) => {
-                let inner =
-                    RuntimeCall::Utility(pallet_utility::pallet::Call::force_batch { calls });
-                let payload = people::tx().proxy().proxy(
-                    MultiAddress::Id(*real),
-                    // Legacy signed with force_proxy_type = Any.
-                    Some(ProxyType::Any),
-                    inner,
-                );
-                tx_client.create_signed(&payload, signer, params).await?
-            }
-            None => {
-                let payload = people::tx().utility().force_batch(calls);
-                tx_client.create_signed(&payload, signer, params).await?
-            }
-        };
+        let payload = ticket_batch_tx(tickets, dim, proxy_for);
+        let signed = self
+            .client
+            .tx()
+            .await?
+            .create_signed(&payload, signer, params)
+            .await?;
         let tx_hash = format!("{:?}", signed.hash());
         tracing::info!(batch = tickets.len(), dim = dim.as_str(), tx = %tx_hash, "submitting ticket batch");
 
@@ -237,14 +252,46 @@ pub struct FinalizedBatch {
     pub block_hash: String,
 }
 
-/// One `ProofOfInk.set_invite_ticket` inner call.
-fn set_invite_ticket_call(dim: Dim, ticket: AccountId32) -> RuntimeCall {
+/// The extrinsic that registers `tickets` for `dim`: a `Utility.force_batch`
+/// of `set_invite_ticket` calls, wrapped in `Proxy.proxy` for `proxy_for`
+/// when the inviter signs as its proxy. Encoded by name against the live
+/// runtime.
+fn ticket_batch_tx(
+    tickets: &[AccountId32],
+    dim: Dim,
+    proxy_for: Option<&AccountId32>,
+) -> DynamicPayload<Vec<Value>> {
+    let calls = Value::unnamed_composite(
+        tickets
+            .iter()
+            .map(|ticket| set_invite_ticket_call(dim, ticket))
+            .collect::<Vec<_>>(),
+    );
+    match proxy_for {
+        Some(real) => subxt::dynamic::tx(
+            "Proxy",
+            "proxy",
+            vec![
+                Value::unnamed_variant("Id", [Value::from_bytes(real.0)]),
+                // force_proxy_type = Some(Any), as the pool has always signed.
+                Value::unnamed_variant("Some", [Value::unnamed_variant("Any", [])]),
+                Value::unnamed_variant("Utility", [Value::unnamed_variant("force_batch", [calls])]),
+            ],
+        ),
+        None => subxt::dynamic::tx("Utility", "force_batch", vec![calls]),
+    }
+}
+
+/// One `set_invite_ticket` call for `dim`, as a `RuntimeCall` variant.
+fn set_invite_ticket_call(dim: Dim, ticket: &AccountId32) -> Value {
     match dim {
-        Dim::ProofOfInk => {
-            RuntimeCall::ProofOfInk(indiv_pallet_proof_of_ink::pallet::Call::set_invite_ticket {
-                ticket,
-            })
-        }
+        Dim::ProofOfInk => Value::unnamed_variant(
+            "ProofOfInk",
+            [Value::unnamed_variant(
+                "set_invite_ticket",
+                [Value::from_bytes(ticket.0)],
+            )],
+        ),
     }
 }
 
@@ -253,31 +300,337 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_runtime_with_invites_meets_the_contract_for_every_dim() {
-        chain_types::contract::check_all(
-            &chain_fixtures::People::NextPeoplePaseo3006000.metadata(),
-            &contracts(&[Dim::ProofOfInk]),
-        )
-        .unwrap();
+    fn every_runtime_with_invites_meets_the_contract_for_every_dim() {
+        for fixture in runtimes_with_invites() {
+            chain_types::contract::check_all(&fixture.metadata(), &contracts(&[Dim::ProofOfInk]))
+                .unwrap_or_else(|error| panic!("{fixture:?}: {error}"));
+        }
     }
 
-    /// The `polkadot` People runtime: the calls the pool encodes through the
-    /// generated API take a `RuntimeCall` that differs there, so the pool is
-    /// refused at connect rather than on its first refill.
-    #[test]
-    fn a_runtime_the_generated_api_was_not_built_from_is_refused() {
-        let other = chain_fixtures::People::PeoplePolkadot2007001.metadata();
-        let error = chain_types::contract::check_all(&other, &[POOL]).unwrap_err();
-        let generated = error
-            .failures
+    /// The recorded runtimes that have `ProofOfInk`.
+    fn runtimes_with_invites() -> Vec<chain_fixtures::People> {
+        chain_fixtures::People::ALL
+            .into_iter()
+            .filter(|fixture| fixture.metadata().pallet_by_name("ProofOfInk").is_some())
+            .collect()
+    }
+
+    /// `call`'s first two bytes in `metadata`: its pallet's index and its own.
+    fn call_index(metadata: &subxt::Metadata, pallet: &str, call: &str) -> [u8; 2] {
+        let pallet = metadata.pallet_by_name(pallet).unwrap();
+        [
+            pallet.call_index(),
+            pallet.call_variant_by_name(call).unwrap().index,
+        ]
+    }
+
+    /// The index of `variant` in the enum type `ty`.
+    fn variant_index(metadata: &subxt::Metadata, ty: u32, variant: &str) -> u8 {
+        let scale_info::TypeDef::Variant(def) = &metadata.types().resolve(ty).unwrap().type_def
+        else {
+            panic!("type {ty} is not an enum");
+        };
+        def.variants
             .iter()
-            .find(|line| line.starts_with("generated API: "))
-            .expect("the generated-API check fails");
-        assert!(
-            generated.contains("Utility::force_batch (call)"),
-            "{generated}"
-        );
-        assert!(generated.contains("Proxy::proxy (call)"), "{generated}");
+            .find(|v| v.name == variant)
+            .unwrap_or_else(|| panic!("no {variant} in type {ty}"))
+            .index
+    }
+
+    /// The type of `Proxy.proxy`'s argument at `field`.
+    fn proxy_arg_ty(metadata: &subxt::Metadata, field: usize) -> u32 {
+        metadata
+            .pallet_by_name("Proxy")
+            .unwrap()
+            .call_variant_by_name("proxy")
+            .unwrap()
+            .fields[field]
+            .ty
+            .id
+    }
+
+    /// The `T` of the `Option<T>` type `ty`.
+    fn option_inner(metadata: &subxt::Metadata, ty: u32) -> u32 {
+        let scale_info::TypeDef::Variant(def) = &metadata.types().resolve(ty).unwrap().type_def
+        else {
+            panic!("type {ty} is not an Option");
+        };
+        def.variants
+            .iter()
+            .find(|v| v.name == "Some")
+            .unwrap()
+            .fields[0]
+            .ty
+            .id
+    }
+
+    fn encoded(payload: &DynamicPayload<Vec<Value>>, metadata: &subxt::Metadata) -> Vec<u8> {
+        subxt::ext::frame_decode::extrinsics::encode_call_data(
+            payload.pallet_name(),
+            payload.call_name(),
+            payload.call_data(),
+            metadata,
+            metadata.types(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_ticket_batch_encodes_as_a_force_batch_of_set_invite_ticket_calls() {
+        use subxt::ext::codec::{Compact, Encode as _};
+
+        let tickets = [AccountId32([1; 32]), AccountId32([2; 32])];
+        let inviter = AccountId32([9; 32]);
+        for fixture in runtimes_with_invites() {
+            let metadata = fixture.metadata();
+            let mut batch = call_index(&metadata, "Utility", "force_batch").to_vec();
+            Compact(tickets.len() as u32).encode_to(&mut batch);
+            for ticket in &tickets {
+                batch.extend(call_index(&metadata, "ProofOfInk", "set_invite_ticket"));
+                batch.extend(ticket.0);
+            }
+
+            assert_eq!(
+                encoded(&ticket_batch_tx(&tickets, Dim::ProofOfInk, None), &metadata),
+                batch,
+                "{fixture:?}"
+            );
+
+            let mut proxied = call_index(&metadata, "Proxy", "proxy").to_vec();
+            proxied.push(variant_index(&metadata, proxy_arg_ty(&metadata, 0), "Id"));
+            proxied.extend(inviter.0);
+            let force_proxy_type = proxy_arg_ty(&metadata, 1);
+            proxied.push(variant_index(&metadata, force_proxy_type, "Some"));
+            proxied.push(variant_index(
+                &metadata,
+                option_inner(&metadata, force_proxy_type),
+                "Any",
+            ));
+            proxied.extend(&batch);
+
+            assert_eq!(
+                encoded(
+                    &ticket_batch_tx(&tickets, Dim::ProofOfInk, Some(&inviter)),
+                    &metadata
+                ),
+                proxied,
+                "{fixture:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_invite_quota_and_the_balance_are_read_by_account() {
+        use chain_fixtures::mock::{self, storage_key};
+        use subxt::ext::codec::Encode as _;
+
+        let (funded, unknown) = (AccountId32([1; 32]), AccountId32([2; 32]));
+        for fixture in runtimes_with_invites() {
+            let metadata = fixture.metadata();
+            // `AccountInfo { nonce, consumers, providers, sufficients,
+            // data: AccountData { free, reserved, frozen, flags } }`.
+            let info = (
+                3_u32,
+                0_u32,
+                1_u32,
+                0_u32,
+                (5_000_u128, 0_u128, 0_u128, 1_u128 << 127),
+            )
+                .encode();
+            let state = vec![
+                (
+                    storage_key(&metadata, "ProofOfInk", "AvailableInvites", (funded,)),
+                    12_u32.encode(),
+                ),
+                (storage_key(&metadata, "System", "Account", (funded,)), info),
+            ];
+            let (client, _rpc) = mock::client::<PeopleConfig>(fixture.bytes(), |builder| {
+                mock::storage(builder, state)
+            })
+            .await;
+            let chain = PeopleChain::from_online(client);
+
+            assert_eq!(
+                chain
+                    .available_invites(Dim::ProofOfInk, &funded)
+                    .await
+                    .unwrap(),
+                12,
+                "{fixture:?}"
+            );
+            assert_eq!(
+                chain
+                    .available_invites(Dim::ProofOfInk, &unknown)
+                    .await
+                    .unwrap(),
+                0,
+                "{fixture:?}"
+            );
+            assert_eq!(
+                chain.free_balance(&funded).await.unwrap(),
+                5_000,
+                "{fixture:?}"
+            );
+            assert_eq!(
+                chain.free_balance(&unknown).await.unwrap(),
+                0,
+                "{fixture:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_people_runtime_meets_the_pool_contract() {
+        for fixture in chain_fixtures::People::ALL {
+            chain_types::contract::check_all(&fixture.metadata(), &[POOL])
+                .unwrap_or_else(|error| panic!("{fixture:?}: {error}"));
+        }
+        chain_types::contract::check_all(&chain_types::metadata_arc(), &[POOL])
+            .unwrap_or_else(|error| panic!("vendored: {error}"));
+    }
+
+    /// `fixture`'s runtime with `edit` applied to its metadata.
+    fn reshaped(
+        fixture: chain_fixtures::People,
+        edit: impl FnOnce(&mut subxt::ext::frame_metadata::v16::RuntimeMetadataV16),
+    ) -> subxt::Metadata {
+        use subxt::ext::codec::{Decode as _, Encode as _};
+        use subxt::ext::frame_metadata::{RuntimeMetadata, RuntimeMetadataPrefixed};
+
+        let mut prefixed = RuntimeMetadataPrefixed::decode(&mut &fixture.bytes()[..]).unwrap();
+        let RuntimeMetadata::V16(metadata) = &mut prefixed.1 else {
+            panic!("{fixture:?}: fixtures are V16 metadata");
+        };
+        edit(metadata);
+        subxt::Metadata::decode_from(&prefixed.encode()[..]).unwrap()
+    }
+
+    /// A runtime that keeps every item the pool uses, by name, but declares
+    /// one with types the pool cannot read or encode is refused at connect, by
+    /// the type check that covers that item and no other.
+    #[test]
+    fn a_runtime_with_items_of_other_types_is_refused_by_each_type_check() {
+        use scale_info::{form::PortableForm, TypeDef, TypeDefPrimitive};
+        use subxt::ext::frame_metadata::v16::{PalletMetadata, StorageEntryType};
+
+        fn primitive(
+            metadata: &subxt::ext::frame_metadata::v16::RuntimeMetadataV16,
+            want: TypeDefPrimitive,
+        ) -> u32 {
+            metadata
+                .types
+                .types
+                .iter()
+                .find(|ty| ty.ty.type_def == TypeDef::Primitive(want.clone()))
+                .expect("the registry has the primitive")
+                .id
+        }
+        fn pallet<'a>(
+            metadata: &'a mut subxt::ext::frame_metadata::v16::RuntimeMetadataV16,
+            name: &str,
+        ) -> &'a mut PalletMetadata<PortableForm> {
+            metadata
+                .pallets
+                .iter_mut()
+                .find(|pallet| pallet.name == name)
+                .unwrap_or_else(|| panic!("no pallet {name}"))
+        }
+        fn set_value(
+            metadata: &mut subxt::ext::frame_metadata::v16::RuntimeMetadataV16,
+            pallet_name: &str,
+            entry: &str,
+            to: u32,
+        ) {
+            let entry = pallet(metadata, pallet_name)
+                .storage
+                .as_mut()
+                .unwrap()
+                .entries
+                .iter_mut()
+                .find(|item| item.name == entry)
+                .unwrap();
+            let StorageEntryType::Map { value, .. } = &mut entry.ty else {
+                panic!("{pallet_name}::{} is a map", entry.name);
+            };
+            *value = to.into();
+        }
+        /// Repoints `call`'s first argument at `to`. The call enum belongs to
+        /// its pallet alone, so nothing else changes.
+        fn set_argument(
+            metadata: &mut subxt::ext::frame_metadata::v16::RuntimeMetadataV16,
+            pallet_name: &str,
+            call: &str,
+            to: u32,
+        ) {
+            let calls = pallet(metadata, pallet_name).calls.as_ref().unwrap().ty.id;
+            let ty = metadata
+                .types
+                .types
+                .iter_mut()
+                .find(|ty| ty.id == calls)
+                .unwrap();
+            let TypeDef::Variant(variants) = &mut ty.ty.type_def else {
+                panic!("{pallet_name}'s calls are an enum");
+            };
+            variants
+                .variants
+                .iter_mut()
+                .find(|variant| variant.name == call)
+                .unwrap()
+                .fields[0]
+                .ty = to.into();
+        }
+
+        type Edit = fn(&mut subxt::ext::frame_metadata::v16::RuntimeMetadataV16);
+        let cases: [(&str, Edit, &[&str]); 4] = [
+            (
+                "System::Account without data.free",
+                |metadata| {
+                    let to = primitive(metadata, TypeDefPrimitive::U32);
+                    set_value(metadata, "System", "Account", to);
+                },
+                &["System::Account types"],
+            ),
+            (
+                "force_batch taking a u32",
+                |metadata| {
+                    let to = primitive(metadata, TypeDefPrimitive::U32);
+                    set_argument(metadata, "Utility", "force_batch", to);
+                },
+                // The ticket check encodes its ticket inside a batch too.
+                &["ticket batch encoding", "ProofOfInk types"],
+            ),
+            (
+                "AvailableInvites holding a bool",
+                |metadata| {
+                    let to = primitive(metadata, TypeDefPrimitive::Bool);
+                    set_value(metadata, "ProofOfInk", "AvailableInvites", to);
+                },
+                &["ProofOfInk types"],
+            ),
+            (
+                "set_invite_ticket taking a u32",
+                |metadata| {
+                    let to = primitive(metadata, TypeDefPrimitive::U32);
+                    set_argument(metadata, "ProofOfInk", "set_invite_ticket", to);
+                },
+                &["ProofOfInk types"],
+            ),
+        ];
+        for fixture in runtimes_with_invites() {
+            for (shape, edit, checks) in cases {
+                let metadata = reshaped(fixture, edit);
+                let error =
+                    chain_types::contract::check_all(&metadata, &contracts(&[Dim::ProofOfInk]))
+                        .unwrap_err();
+                let failed: Vec<&str> = error
+                    .failures
+                    .iter()
+                    .map(|line| line.split(": ").next().unwrap())
+                    .collect();
+                assert_eq!(failed, checks, "{fixture:?}, {shape}: {error}");
+            }
+        }
     }
 
     #[test]
