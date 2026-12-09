@@ -792,59 +792,122 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vendored_metadata_extensions_are_all_in_the_tuple() {
-        let metadata = metadata_arc();
-        let declared: Vec<&str> = metadata
-            .extrinsic()
-            .transaction_extensions_to_use_for_encoding()
-            .map(|extension| extension.identifier())
-            .collect();
+    /// Every fixture and this build's vendored blobs, with the tuple that
+    /// signs for its chain.
+    fn every_runtime() -> Vec<(
+        String,
+        subxt::metadata::ArcMetadata,
+        &'static [&'static str],
+    )> {
+        let people = chain_fixtures::People::ALL
+            .map(|fixture| (format!("{fixture:?}"), fixture.metadata(), TUPLE_EXTENSIONS));
+        let asset_hub = chain_fixtures::AssetHub::ALL.map(|fixture| {
+            (
+                format!("{fixture:?}"),
+                fixture.metadata(),
+                ASSET_HUB_TUPLE_EXTENSIONS,
+            )
+        });
+        let vendored = [
+            (
+                "vendored People".to_owned(),
+                metadata_arc(),
+                TUPLE_EXTENSIONS,
+            ),
+            (
+                "vendored Asset Hub".to_owned(),
+                asset_hub::metadata_arc(),
+                ASSET_HUB_TUPLE_EXTENSIONS,
+            ),
+        ];
+        people
+            .into_iter()
+            .chain(asset_hub)
+            .chain(vendored)
+            .collect()
+    }
 
+    /// The fixtures are what the offline tests check a runtime's shape
+    /// against, so the runtime this build is generated from has to be one of
+    /// them: refreshing a vendored blob to a runtime no fixture records fails
+    /// here, until that runtime's fixture is recorded too.
+    #[test]
+    fn each_vendored_blob_is_a_fixture_runtime() {
+        let people = chain_fixtures::RuntimeVersion::of(&metadata_arc());
         assert!(
-            !declared.is_empty(),
-            "vendored metadata must declare transaction extensions"
+            chain_fixtures::People::ALL.iter().any(|fixture| {
+                fixture.spec_name() == people.spec_name
+                    && fixture.spec_version() == people.spec_version
+            }),
+            "vendored People runtime {} {} has no fixture in chain-fixtures",
+            people.spec_name,
+            people.spec_version
         );
-        for name in &declared {
-            assert!(
-                TUPLE_EXTENSIONS.contains(name),
-                "vendored metadata declares extension {name}, which the tuple cannot satisfy"
-            );
+        let asset_hub = chain_fixtures::RuntimeVersion::of(&asset_hub::metadata_arc());
+        assert!(
+            chain_fixtures::AssetHub::ALL.iter().any(|fixture| {
+                fixture.spec_name() == asset_hub.spec_name
+                    && fixture.spec_version() == asset_hub.spec_version
+            }),
+            "vendored Asset Hub runtime {} {} has no fixture in chain-fixtures",
+            asset_hub.spec_name,
+            asset_hub.spec_version
+        );
+    }
+
+    #[test]
+    fn every_runtimes_encoding_extensions_are_all_in_the_tuple() {
+        for (runtime, metadata, tuple) in every_runtime() {
+            let declared: Vec<&str> = metadata
+                .extrinsic()
+                .transaction_extensions_to_use_for_encoding()
+                .map(|extension| extension.identifier())
+                .collect();
+            assert!(!declared.is_empty(), "{runtime} declares no extensions");
+            for name in &declared {
+                assert!(
+                    tuple.contains(name),
+                    "{runtime} declares extension {name}, which the tuple cannot satisfy"
+                );
+            }
         }
     }
 
     #[test]
     fn a_v4_extrinsic_resolves_to_extension_version_zero() {
-        assert_eq!(
-            metadata_arc()
-                .extrinsic()
-                .transaction_extension_version_to_use_for_decoding(),
-            0,
-            "subxt must read a versionless (v4) extrinsic as extension \
-             version 0; anything else signs bytes the runtime cannot decode"
-        );
+        for (runtime, metadata, _) in every_runtime() {
+            assert_eq!(
+                metadata
+                    .extrinsic()
+                    .transaction_extension_version_to_use_for_decoding(),
+                0,
+                "{runtime}: subxt must read a versionless (v4) extrinsic as \
+                 extension version 0; anything else signs bytes the runtime \
+                 cannot decode"
+            );
+        }
     }
 
     #[test]
     fn version_zero_extensions_are_all_in_the_tuple() {
-        let metadata = metadata_arc();
-        let declared: Vec<&str> = metadata
-            .extrinsic()
-            .transaction_extensions_by_version(0)
-            .expect("version 0 is always declared")
-            .map(|extension| extension.identifier())
-            .collect();
-
-        assert!(
-            !declared.is_empty(),
-            "version 0 must declare transaction extensions"
-        );
-        for name in &declared {
+        for (runtime, metadata, tuple) in every_runtime() {
+            let declared: Vec<&str> = metadata
+                .extrinsic()
+                .transaction_extensions_by_version(0)
+                .expect("version 0 is always declared")
+                .map(|extension| extension.identifier())
+                .collect();
             assert!(
-                TUPLE_EXTENSIONS.contains(name),
-                "version 0 declares extension {name}, which the tuple cannot \
-                 satisfy — a v4 extrinsic would not encode it"
+                !declared.is_empty(),
+                "{runtime}: version 0 declares nothing"
             );
+            for name in &declared {
+                assert!(
+                    tuple.contains(name),
+                    "{runtime}: version 0 declares extension {name}, which the \
+                     tuple cannot satisfy — a v4 extrinsic would not encode it"
+                );
+            }
         }
     }
 
