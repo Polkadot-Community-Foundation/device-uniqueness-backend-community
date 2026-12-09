@@ -3,6 +3,9 @@
 
 use anyhow::Context as _;
 use chain_client::WriterSigner;
+use chain_types::contract::{
+    all_generated, generated_call, generated_storage, Contract, Item, Requirement, PEOPLE_SIGNING,
+};
 use chain_types::people;
 use chain_types::people::runtime_types::next_people_paseo_runtime::{ProxyType, RuntimeCall};
 use chain_types::people::runtime_types::{indiv_pallet_proof_of_ink, pallet_utility};
@@ -13,6 +16,78 @@ use subxt::OnlineClient;
 
 use crate::tickets::Dim;
 
+/// What the pool relies on in the People runtime whatever DIMs it mints (see
+/// [`chain_types::contract`]).
+const POOL: Contract = Contract {
+    chain: "People",
+    requirements: &[
+        PEOPLE_SIGNING,
+        Requirement::One(Item::call("Utility", "force_batch", &["calls"])),
+        Requirement::One(Item::call(
+            "Proxy",
+            "proxy",
+            &["real", "force_proxy_type", "call"],
+        )),
+        Requirement::One(Item::storage("System", "Account", 1)),
+        Requirement::One(Item::event("System", "ExtrinsicFailed")),
+        Requirement::One(Item::event("Utility", "ItemCompleted")),
+        Requirement::One(Item::event("Utility", "ItemFailed")),
+        Requirement::One(Item::runtime_api("AccountNonceApi", "account_nonce")),
+        Requirement::Check {
+            name: "generated API",
+            check: |metadata| {
+                let batch = || {
+                    RuntimeCall::Utility(pallet_utility::pallet::Call::force_batch {
+                        calls: vec![],
+                    })
+                };
+                all_generated([
+                    generated_call(metadata, &people::tx().utility().force_batch(vec![])),
+                    generated_call(
+                        metadata,
+                        &people::tx().proxy().proxy(
+                            MultiAddress::Id(AccountId32([0; 32])),
+                            None,
+                            batch(),
+                        ),
+                    ),
+                    generated_storage(metadata, &people::storage().system().account()),
+                ])
+            },
+        },
+    ],
+};
+
+/// What minting ProofOfInk tickets relies on: the inviter's quota and the call
+/// that registers a ticket. The call is encoded inside `force_batch`, so the
+/// pool's generated-API check covers its types.
+const PROOF_OF_INK: Contract = Contract {
+    chain: "People",
+    requirements: &[
+        Requirement::One(Item::storage("ProofOfInk", "AvailableInvites", 1)),
+        Requirement::One(Item::call("ProofOfInk", "set_invite_ticket", &["ticket"])),
+        Requirement::Check {
+            name: "generated API",
+            check: |metadata| {
+                generated_storage(
+                    metadata,
+                    &people::storage().proof_of_ink().available_invites(),
+                )
+            },
+        },
+    ],
+};
+
+/// What the pool relies on in the People runtime when it mints `dims`.
+#[must_use]
+pub fn contracts(dims: &[Dim]) -> Vec<Contract> {
+    std::iter::once(POOL)
+        .chain(dims.iter().map(|dim| match dim {
+            Dim::ProofOfInk => PROOF_OF_INK,
+        }))
+        .collect()
+}
+
 /// Connected People Chain client (cheap to clone; shares one connection).
 #[derive(Clone)]
 pub struct PeopleChain {
@@ -20,11 +95,15 @@ pub struct PeopleChain {
 }
 
 impl PeopleChain {
-    /// Connect to the People Chain RPC (auto-reconnecting) and load its metadata.
-    pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        Ok(Self {
-            client: chain_client::connect(url).await?,
-        })
+    /// Connect to the People Chain RPC (auto-reconnecting), load its metadata,
+    /// and refuse a runtime that lacks what minting `dims` relies on
+    /// ([`contracts`]), naming every item that failed.
+    pub async fn connect(url: &str, dims: &[Dim]) -> anyhow::Result<Self> {
+        let client = chain_client::connect(url).await?;
+        let at = client.at_current_block().await?;
+        chain_types::contract::check_all(at.metadata_ref(), &contracts(dims))
+            .with_context(|| format!("People at {url}"))?;
+        Ok(Self { client })
     }
 
     /// Wrap an already-constructed client — the mock seam the offline tests
@@ -166,5 +245,41 @@ fn set_invite_ticket_call(dim: Dim, ticket: AccountId32) -> RuntimeCall {
                 ticket,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_vendored_people_runtime_meets_the_contract_for_every_dim() {
+        chain_types::contract::check_all(
+            &chain_types::metadata_arc(),
+            &contracts(&[Dim::ProofOfInk]),
+        )
+        .unwrap();
+    }
+
+    /// The `polkadot` People runtime: the calls the pool encodes through the
+    /// generated API take a `RuntimeCall` that differs there, so the pool is
+    /// refused at connect rather than on its first refill.
+    #[test]
+    fn a_runtime_the_generated_api_was_not_built_from_is_refused() {
+        let other = subxt::Metadata::decode_from(include_bytes!(
+            "../../chain-types/metadata/metadata.polkadot.scale"
+        ))
+        .unwrap();
+        let error = chain_types::contract::check_all(&other, &[POOL]).unwrap_err();
+        let generated = error
+            .failures
+            .iter()
+            .find(|line| line.starts_with("generated API: "))
+            .expect("the generated-API check fails");
+        assert!(
+            generated.contains("Utility::force_batch (call)"),
+            "{generated}"
+        );
+        assert!(generated.contains("Proxy::proxy (call)"), "{generated}");
     }
 }
