@@ -106,10 +106,9 @@ jobs:
 
       - run: gcloud auth configure-docker "${IMAGE_REPO%%/*}" --quiet
 
+      # No external layer cache: nothing is imported from, or exported to, a
+      # cache that other workflow runs can write.
       - name: Build and push
-        env:
-          CACHE_FROM: ${{ env.IMAGE_REPO }}:buildcache
-          CACHE_TO: ${{ env.IMAGE_REPO }}:buildcache
         run: docker buildx bake --push all
 
       - id: summary
