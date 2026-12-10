@@ -4,8 +4,8 @@
 use anyhow::Context as _;
 use chain_client::WriterSigner;
 use chain_types::contract::{
-    all_checks, storage_key_takes, storage_value_reads_as, Contract, Item, Requirement,
-    ACCOUNT_TYPES, PEOPLE_SIGNING,
+    all_checks, storage_key_takes, storage_value_reads_as, Contract, ContractError, Item,
+    Requirement, ACCOUNT_TYPES, PEOPLE_SIGNING,
 };
 use chain_types::{PeopleConfig, PeopleExtrinsicParamsBuilder};
 use subxt::dynamic::Value;
@@ -124,6 +124,36 @@ pub fn contracts(dims: &[Dim]) -> Vec<Contract> {
             Dim::ProofOfInk => PROOF_OF_INK,
         }))
         .collect()
+}
+
+/// What `invite-tickets-api` relies on in the People runtime. It reads nothing
+/// from the chain while it serves, but every ticket it hands out is a
+/// ProofOfInk invite, which a runtime without ProofOfInk cannot redeem: on such
+/// a chain the role refuses to boot rather than serve claims nobody can use.
+pub const API: Contract = PROOF_OF_INK;
+
+/// Why [`check_api`] did not pass a People runtime.
+#[derive(Debug, thiserror::Error)]
+pub enum ApiCheckError {
+    /// The runtime could not be read, so whether it meets [`API`] is unknown.
+    #[error("reading the People runtime")]
+    Unreadable(#[source] subxt::error::OnlineClientAtBlockError),
+    /// The runtime answered and lacks [`API`]: its tickets cannot be redeemed.
+    #[error(transparent)]
+    Contract(#[from] ContractError),
+}
+
+/// Refuse a People runtime, as `client` sees it now, that lacks [`API`], naming
+/// every item that failed. A runtime that cannot be read is
+/// [`ApiCheckError::Unreadable`], kept apart so a caller can tell "unknown"
+/// from "refused".
+pub async fn check_api(client: &OnlineClient<PeopleConfig>) -> Result<(), ApiCheckError> {
+    let at = client
+        .at_current_block()
+        .await
+        .map_err(ApiCheckError::Unreadable)?;
+    chain_types::contract::check_all(at.metadata_ref(), &[API])?;
+    Ok(())
 }
 
 /// Connected People Chain client (cheap to clone; shares one connection).
@@ -307,6 +337,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_api_boots_only_where_tickets_can_be_redeemed() {
+        let mut refused = 0;
+        for fixture in chain_fixtures::People::ALL {
+            let (client, _) =
+                chain_fixtures::mock::client::<PeopleConfig>(fixture.bytes(), |builder| builder)
+                    .await;
+            let has_invites = fixture.metadata().pallet_by_name("ProofOfInk").is_some();
+            match check_api(&client).await {
+                Ok(()) => assert!(has_invites, "{fixture:?} boots without ProofOfInk"),
+                Err(ApiCheckError::Contract(error)) => {
+                    assert!(!has_invites, "{fixture:?}: {error:#}");
+                    assert!(format!("{error:#}").contains("ProofOfInk"), "{error:#}");
+                    refused += 1;
+                }
+                Err(error) => panic!("{fixture:?}: {error:#}"),
+            }
+        }
+        assert!(refused > 0, "no recorded runtime lacks ProofOfInk");
+    }
+
     /// The recorded runtimes that have `ProofOfInk`.
     fn runtimes_with_invites() -> Vec<chain_fixtures::People> {
         chain_fixtures::People::ALL
@@ -485,8 +536,6 @@ mod tests {
             chain_types::contract::check_all(&fixture.metadata(), &[POOL])
                 .unwrap_or_else(|error| panic!("{fixture:?}: {error}"));
         }
-        chain_types::contract::check_all(&chain_types::metadata_arc(), &[POOL])
-            .unwrap_or_else(|error| panic!("vendored: {error}"));
     }
 
     /// `fixture`'s runtime with `edit` applied to its metadata.

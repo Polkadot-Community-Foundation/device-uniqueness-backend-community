@@ -62,7 +62,7 @@ create now. See "How the workspace grows" below.
 | `username-indexer` | Username **indexer + public reads** of Asset Hub's `DotnsGateway::AccountNames` (finalized state, plus the unfinalized window indexed speculatively on top of it): prefix search (`GET /api/v1/usernames/search`, paginated, per-IP rate limited) plus the optional proof-of-compute gate and its `POST /api/v1/poc/issue` puzzle issuance. The single-username lookup (`GET /api/v1/usernames/{username}`) is retired in favour of `search` and serves the JSON 404, like the removed list endpoint. Read-only projection; can be down without affecting registration. | `username-indexer` (+ own Postgres) |
 | `notifications` | Thin `/api/v1/notify` relay. Verify-only Ed25519 JWT, stateless, DB-free, per-subject rate limited. No `depends_on`. iOS APNs (token auth, HTTP/2) + Android FCM (v1, OAuth2) providers, each optional. `APNS_ENVIRONMENT` picks the APNs host tried first; a `BadDeviceToken` rejection is retried once against the sibling host, so one relay serves both production and sandbox device tokens. | `notify-relay` |
 | `turn` | Stateless TURN credential issuer over a selectable provider (`TURN_PROVIDER`), which is the one axis on which this service's behaviour genuinely differs. **`cloudflare`** (default): Cloudflare Realtime TURN mints both halves and returns the ICE server list with them, so there is no shared secret and nothing computed locally; one credential is fetched per request, the last good response is cached and served if Cloudflare is unreachable, after three consecutive failures the client serves that cache directly for 30s rather than making every caller wait out a timeout, and with nothing cached issuance is a 503. The cache covers *transient* failure only: a 4xx that is not 408 or 429 is Cloudflare saying this request will never succeed as configured — a revoked, wrong or mis-scoped token — so it is a 503 on the first request rather than a stale credential served to everyone at `warn` until the cache runs out and the breaker stops making the calls that would surface it. A cached credential is served only while a floor of its life remains, and that floor is derived from `TURN_TTL_SECS` (a minute, but never more than a quarter of the TTL) so a short TTL narrows the window rather than silently emptying the cache. **`coturn`**: a relay the operator runs in `--use-auth-secret` mode, where this service computes the credential itself (username = expiry:id, password = HMAC over the username under the relay-shared secret) and echoes the configured `ICE_SERVERS`, which is required on this provider and must name at least one relay — nothing upstream supplies it here, so an empty list would mint credentials with nothing to use them against; it reaches no network, so it cannot be unavailable and never returns that 503. Only the selected provider's configuration is read, so a deployment holds one provider's secret and not the other's, and a `TURN_SECRET` present while the provider is `cloudflare` is refused at boot rather than ignored — an existing relay deployment cannot silently land on the wrong provider. Two authorization paths: JWT-gated `POST /api/v1/turn/issue`, and — behind `TURN_PROOF_ENABLED` — proof-authorized `POST /api/v1/turn/issue-with-proof`, where a device proven under devicehood or a person redeems a ring-VRF membership proof instead of presenting a JWT. Redemption is a single request with no challenge round trip: the client supplies a timestamp, the server derives the proved message itself as `blake2b256(label ‖ timestamp)` and accepts it only inside a bounded clock skew, so nothing about the request is minted or stored. There is deliberately no client-chosen nonce and no genesis in the digest: the product builds this message and only needs a clock; chain identity is the ring root the server verifies against. Ring-VRF proofs are deterministic, so a person's proof for one second is one fixed value. The request repeats the collection id from TrUAPI's `ringLocation`; the server accepts only the canonical `pop:polkadot.network/people-lite` and `pop:polkadot.network/people` ids, selects that collection's independently refreshed root cache, and never falls through to the other. Required `ringIndex` and `ringRevision` name the single server-held root verification runs against, so every request costs at most one ring verification and a pair the server no longer holds is refused before admission. Proof bytes are the host's raw ring-VRF signature, with no SCALE length prefix. Each request names the `productId` it proves for, and the server verifies under the context it derives itself for that product (`blake2b256("product/" ‖ productId ‖ "/" ‖ indexBytes(suffix))`, the derivation the hosts use); an unlisted product is refused before verification. One context per product rather than one shared context is what keeps hosts from prompting the user — they prompt only when the proof context is not the calling product's own — at the cost of a per-person budget that is also per product. Requests never read the chain, verification concurrency defaults to available CPUs minus one (floor one), and a request that finds every slot busy queues for one — up to `TURN_PROOF_MAX_WAITERS` of them, each for at most `TURN_PROOF_MAX_WAIT_MS` (1024 and 3 s by default, under the clients' 5 s fetch timeout) — before returning 503, so a burst of players refreshing together is absorbed by the queue rather than turned into retries, and a dead RPC never blocks boot or `/turn/issue`. The contextual alias recovered from a proof remains private under both providers, by different means. On `cloudflare` it ends at the throttle: it is an in-memory rate-limit key and nothing else, because Cloudflare mints the username and no part of the response is derived from the prover. On `coturn` there is no external minter, so the alias is additionally an input to a domain-separated, `TURN_SECRET`-keyed HMAC yielding one opaque 16-byte credential id per person and product — recoverable by nobody without the secret, and 16 bytes rather than the JWT route's 8 random ones so the two routes' credentials are indistinguishable by shape. Neither provider puts the alias itself in a response, a log, or a metric. The response reports the life remaining on the credential: the configured `TURN_TTL_SECS` on `coturn`, which mints to order, and on `cloudflare` the TTL Cloudflare granted except when a cached credential is served during an outage, when it is whatever that one has left. Serving cache is the one window in which callers share a username; it is logged at `warn` on every request for that reason. Both routes admit against their rate limit before issuing, and hand the slot back if issuance then fails upstream: an outage is not the caller's doing, and on the proof route the budget is per person and per product while a ring-VRF proof for a given second is one fixed value, so charging a 503 to it would lock a person out of a route that gave them nothing. `/turn/issue-with-proof` is the browser-callable route: `OPTIONS` answers the preflight (echoing the requested headers) and every response the route produces carries `access-control-allow-origin: *`. It is not origin-authorized — the proof is the authorization — so the wildcard gives a browser only what a non-browser client already had. `/turn/issue` carries no CORS headers; it is a JWT route called by the apps. No DB; N replicas need no coordination for credentials (rate limits, credential caches and root caches remain per replica, so on `cloudflare` each fetches its own credentials and rides out an outage independently, and on `coturn` each computes from the same shared secret). Each environment runs its own process because one process pins exactly one People Chain RPC and genesis for its root cache. | `turn-api` |
-| `invite-tickets` | JWT-gated `POST /api/v1/invitation-ticket/claim` — synchronous invitation-credential claims from a pre-staged, on-chain-registered sr25519 keypair pool (its own Postgres). This is the route the shipping apps call for ProofOfInk DIM claims. | `invite-tickets-api` (N replicas, DB-only, no signing secret) + `invite-tickets-pool` (single-instance keypair generator + on-chain registrar) |
+| `invite-tickets` | JWT-gated `POST /api/v1/invitation-ticket/claim` — synchronous invitation-credential claims from a pre-staged, on-chain-registered sr25519 keypair pool (its own Postgres). This is the route the shipping apps call for ProofOfInk DIM claims. | `invite-tickets-api` (N replicas, no signing secret; serves from its DB alone, and reads the People runtime only at boot, to refuse one that answers without `ProofOfInk`; an unreachable RPC does not stop it) + `invite-tickets-pool` (single-instance keypair generator + on-chain registrar) |
 | `gateway` (edge) | Public-URL routing via **Caddy**, one site block per environment. The route table is the committed `gateway/Caddyfile`: the `(routes)` snippet is imported once per environment with that environment's upstreams — username GET reads + `/api/v1/poc*` → its `username-indexer`, invitation tickets → its `invite-tickets-api`, TURN → its chain-pinned `turn-api`, notify → the shared `notify-relay`, everything else (attestation-owned writes/availability/root preflight, JWKS, health) → its `device-attestation-api`. Upstreams are container aliases suffixed with `ENV_ID` (`device-attestation-api-paseo-next-v2`), resolved over the shared external `dub-edge` network; an environment that does not run a service points that route at its own `device-attestation-api` so it 404s. Only notify is shared and verifies every environment's tokens from a merged JWKS. This is the **only** container publishing host ports (80/443, plus 443/udp); holds no secrets (both enforced by the compose boundary script). | `caddy` in its own compose project (`-p edge`) |
 
 
@@ -130,9 +130,10 @@ them apart — and differ only in how many processes hold how many secrets.
 
 ### Standard: eight workloads (the default)
 
-> Counts here are a `testnet` build. A `polkadot` build has no invite-tickets,
-> so it runs six workloads and two singleton workers; everything else is
-> identical. See [Choosing a network](operations.md#choosing-a-network).
+> Counts here are for a People runtime with `ProofOfInk` invitations
+> (paseo-next-v2, previewnet). polkadot-test's has none, so a deployment there
+> runs no invite-tickets: six workloads and two singleton workers; everything
+> else is identical. See [Choosing a network](operations.md#choosing-a-network).
 
 Five HTTP services and three single-instance workers, each its own process with its own environment.
 This is what the committed `docker-compose.yml` runs, and it is the recommended shape.
@@ -486,8 +487,8 @@ Operational invariants an agent must respect when touching the code.
   `PayloadVersion` variant, which the candidate verifier matches exhaustively.
 - **The People runtime's `attest` shape decides the accepted format.** `PeopleLite.attest`'s consumer
   registration either carries `username` and `reserved_username` (format `1`) or does not (format
-  `2`). The backend reads which from the live runtime metadata, never from the vendored copy, the
-  same way it reads the signing context, so one release spans the runtime upgrade and runs against a
+  `2`). The backend reads which from the live runtime metadata, the same way it reads the signing
+  context, so one release spans the runtime upgrade and runs against a
   network that has not taken it. Boot refuses a runtime whose `attest` is neither shape. Intake takes
   only the format the runtime accepts at that block. The writer re-reads the shape every pass and
   builds `attest` from the row's format, which its gate has matched to the shape: a row in the
@@ -611,33 +612,35 @@ Operational invariants an agent must respect when touching the code.
   configures it separately. Both pallets see that same account as the attester — under
   `Proxy.proxy(real = P)`, `P` is what `GET /api/v1/attester` returns, on People and Asset Hub
   alike.
-- **The target runtime is a build input.** `DUB_NETWORK` (`testnet` — the default, paseo-next-v2 —
-  or `polkadot`) is read by
-  `crates/chain-types/build.rs`, which every crate that compiles differently per network shares. It
-  picks the vendored blob the People types are generated from, and it decides whether `dub` has the
-  invite-tickets roles: the `polkadot` runtime has no `ProofOfInk`, so there it does not. The
-  invite-tickets library itself builds on every network, and `all-in-one` mounts it at runtime,
-  only when `INVITE_TICKETS_DATABASE_URL` is set. The
-  signing path, the transaction-extension tuples and the edge route table are the same on every
-  network (the tuples are the union of every known runtime's extensions).
+- **One build serves every network.** Nothing is generated from a runtime's metadata and no
+  metadata ships in the binary: every chain read and call resolves by name against the runtime the
+  process connects to, and each role's contract (below) refuses at connect a runtime that lacks
+  an item it uses. The endpoints a deployment sets pick the network. Every build has every role;
+  on a People runtime with no `ProofOfInk` (polkadot-test) a deployment runs no invite-tickets,
+  and both invite-tickets roles' contracts refuse to start there. `all-in-one` mounts invite-tickets
+  only when `INVITE_TICKETS_DATABASE_URL` is set, and then checks the same contract. The signing path, the transaction-extension
+  tuples and the edge route table are the same on every network (the tuples are the union of
+  every known runtime's extensions). Code never keys behaviour on a network name or `spec_name`
+  (paseo-next-v2 and previewnet report the same one): it detects a runtime's shape from its
+  metadata.
 - **`chain-types` holds what the services share about the chains; `chain-client` connects and
   signs.** `chain-types` has one subxt config per chain family, `PeopleConfig` and
   `AssetHubConfig` (their transaction-extension sets differ, and a merged tuple would exceed subxt's
   26-member ceiling), those extension tuples, the contracts each role checks at connect
-  (`chain_types::contract`), and the People API generated from the vendored
-  `crates/chain-types/metadata/metadata.<network>.scale`. Regenerate it with the `subxt metadata …`
-  command at the top of `crates/chain-types/src/lib.rs`. It opens no connection and holds no key:
-  the reconnecting transport, batched storage reads and signing are `chain-client`'s. No service
-  uses the generated API: every one reads and encodes the chains dynamically, by name, into types
-  of its own, so a runtime upgrade that leaves their items alone needs no new build. Asset Hub has
-  no generated API: `metadata/ah.<network>.scale` is vendored beside the People blob, but nothing
-  is generated from it.
+  (`chain_types::contract`). It opens no connection and holds no key: the reconnecting transport,
+  batched storage reads and signing are `chain-client`'s. Every service reads and encodes the
+  chains dynamically, by name, into types of its own, so a runtime upgrade that leaves their items
+  alone needs no new build. Tests run against recorded metadata from `chain-fixtures`, one blob
+  per runtime shape the code branches on.
 - **HTTP** (`device-attestation::http`): router in `http.rs` wrapped in a tower-http stack
   (request-id → trace → 30s timeout) with graceful shutdown. Health at `/livez`, `/readyz` (gates on
   a live Postgres `SELECT 1`, the People Chain RPC and the Asset Hub RPC),
   `/healthcheck`; JWKS at `/.well-known/jwks.json`. Every HTTP role, `all-in-one` included,
-  serves `GET /api/v1/version` from `dub::version`: the workspace version, the git commit and the
-  network, all compiled into the binary, so a deployment cannot misreport them. Through the edge
+  serves `GET /api/v1/version` from `dub::version`: the workspace version and the git commit,
+  compiled into the binary so a deployment cannot misreport them, and as `network` the
+  `spec_name` of the People runtime the role is connected to, read once at boot
+  (`device-attestation-api`, `invite-tickets-api` and `all-in-one`; `null` on every other role,
+  and when the chain could not be read at boot). Through the edge
   it is `device-attestation-api`'s answer. `AppState` carries
   the Postgres pool, `ChainClient`, `Jwt` and `Config`, plus the rate limiter, the attestation CRL
   cache and the optional DeviceCheck / Play Integrity clients. `username-indexer` uses the same tower-http
@@ -668,11 +671,11 @@ Operational invariants an agent must respect when touching the code.
   Once People's `Resources` stops keeping usernames, this is the one source left. Bootstrap scans the map; each finalized block's
   gateway events name the accounts to re-read. The device-name label is the username, the full label
   shadows it for display, and the chat key is the identifier key, which DUB registers as the chat
-  key. Asset Hub has no generated API here: the record and the two events decode dynamically
+  key. The record and the two events decode dynamically
   against the connected runtime, naming only the fields read. An account with no device-name label, or no
   chat key on either label, cannot fill a row and is skipped. Accounts render with the **People**
   SS58 prefix, because that is how clients know them and Asset Hub's own prefix differs on
-  `testnet`. The indexer has no People connection to read it from, so it is required configuration
+  paseo-next-v2. The indexer has no People connection to read it from, so it is required configuration
   (`PEOPLE_SS58_PREFIX`, no default).
   *Trade-off:* a device name that reached People but never Asset Hub (a dotNS lane that failed
   terminally) is not searchable. After the People upgrade it exists nowhere else either.

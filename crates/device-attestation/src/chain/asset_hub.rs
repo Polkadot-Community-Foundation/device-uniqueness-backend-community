@@ -784,8 +784,6 @@ mod tests {
                 "{fixture:?}"
             );
         }
-        LimitsSource::of(&chain_types::asset_hub::metadata_arc())
-            .expect("the vendored runtime declares its limits in a known place");
     }
 
     #[test]

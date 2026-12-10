@@ -35,6 +35,7 @@ pub async fn run() -> anyhow::Result<()> {
     tracing::info!("connected to Asset Hub");
 
     let bind_addr = config.bind_addr;
+    let network = crate::version::network(chain.online()).await;
     let state = AppState::new(pool, chain, asset_hub, jwt, config);
     let probe_state = (
         state.pool.clone(),
@@ -46,7 +47,7 @@ pub async fn run() -> anyhow::Result<()> {
         probe_state,
         |(p, c, a)| device_attestation::http::health::api_probe(p, c, a),
     );
-    let app = crate::version::merge(routes(state));
+    let app = crate::version::merge(routes(state), network);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
