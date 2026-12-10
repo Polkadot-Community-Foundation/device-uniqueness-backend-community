@@ -70,8 +70,9 @@ workloads:
     enabled: false
 
   # The workers are unchanged — they belong to BOTH topologies. On a `polkadot`
-  # build also disable invite-tickets-pool, and drop INVITE_TICKETS_DATABASE_URL
-  # from all-in-one's secretKeys and from `secrets` below.
+  # build also disable invite-tickets-pool, and drop all-in-one's
+  # INVITE_TICKETS_DATABASE_URL from `secrets` below: without it, all-in-one
+  # does not mount invite-tickets.
 
 # The merged process file-serves the committed API reference itself (the same
 # artifact, from GATEWAY_DOCS_ROOT), so the static docs workload is not needed.
@@ -79,10 +80,11 @@ docs:
   enabled: false
 
 secrets:
-  # One secret set, matching all-in-one's hand-enumerated `secretKeys` (plus the
-  # TURN credential its TURN_PROVIDER selects). The per-service entries must be
-  # absent: a secret left behind under a disabled workload is a credential
-  # nobody deploys and nobody rotates, and the chart rejects it.
+  # One secret set, matching all-in-one's hand-enumerated `secretKeys`, plus the
+  # optional ones this environment uses: the TURN credential its TURN_PROVIDER
+  # selects and, to serve claims, INVITE_TICKETS_DATABASE_URL. The per-service
+  # entries must be absent: a secret left behind under a disabled workload is a
+  # credential nobody deploys and nobody rotates, and the chart rejects it.
   all-in-one:
     DEVICE_ATTESTATION_DATABASE_URL: ref+vault://TODO/dub#DEVICE_ATTESTATION_DATABASE_URL
     INDEXER_DATABASE_URL: ref+vault://TODO/dub#INDEXER_DATABASE_URL
