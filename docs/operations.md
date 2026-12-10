@@ -797,8 +797,6 @@ sudo docker compose exec -T postgres psql -U device_attestation -d device_attest
   means the row sat unsubmitted for the whole window — writer down, parked in
   `QUEUED`, or a backlog deeper than the lane drains in time. The client must
   re-register.
-  For an account whose People registration did land, see
-  [re-queueing an expired reservation](#re-queueing-an-expired-reservation).
 - `FAILED_TERMINAL` — inspect `dotns_last_error`. Common causes: `dotns signature
   does not verify` (the client bound it to a different attester than
   `GET /api/v1/attester` returns), `lite label reserved by another account`, or a
@@ -863,49 +861,6 @@ backlog, `QUEUED` rows included, so nothing waits out the shorter window.
 `dub_account_free_balance_planck` carries `chain` on **every** series, People
 included. A selector written as `{role="signer"}` alone matches both chains —
 always pin `chain="people"` or `chain="asset-hub"` in alerts and dashboards.
-
-### Re-queueing an expired reservation
-
-An `EXPIRED` (or `FAILED_TERMINAL`) row whose People half is `ASSIGNED` leaves
-the account with a lite username on People and no name on Asset Hub. Only the
-account can sign a new reservation, and a claim for the same base is the
-client's way of signing one: the signed message covers the base, not the
-digits. List the account in `DOTNS_REPAIR_ACCOUNTS` (`0x`-hex account ids,
-comma-separated, `device-attestation-api` only) and have the user claim the same
-base again. Fill the list only while the writer's dotNS lane is healthy (no
-parked or deferred backlog): a repaired step has only what is left of the new
-signature's window to land. For a listed candidate, before the reserved-name
-check and the device gates, the API checks that:
-
-- the claim carries a `dotns` block reserving the claimed base, and the account
-  is a People consumer whose lite username is `<claimed base>.NN` with the
-  claim's `identifierKey`;
-- on Asset Hub the account has no `AccountNames` lite entry, the label is free in
-  `LiteLabelOwner`, and the dotNS contracts would take the reserved name; or the
-  account's lite entry already is the People label, which is answered `202`
-  without a write;
-- the reservation signature verifies, and at least a quarter of the gateway's
-  signature window is left.
-
-It then re-queues the label's row (`dotns_status` back to `PENDING`, attempts and
-errors cleared) or, with no row, creates one already `ASSIGNED`, and answers
-`202` with the People label and no `registrationOutcome`. A step already
-`SUBMITTING`, or `PENDING`/`RETRY_AFTER` with a signature that leaves at least a
-quarter of the window, is left to the writer and gets the same `202`. A
-`PENDING`/`RETRY_AFTER` step whose stored signature leaves less than that is
-left alone and answered `500` (`dotns repair deferred`) until the writer
-settles it: the writer may still submit it until the full window has passed,
-or expire it. Either way the next claim then succeeds, by re-queueing the
-step or, once the name is on Asset Hub as the People label, with the same
-`202` and no write (`row=landed`). A `RESERVED` step whose name the API's
-Asset Hub read does not show yet is also answered `500` (`dotns repair
-deferred`); the retry gets the landed `202`. A failed chain read, or a People
-or Asset Hub record the API cannot decode, also answers `500`.
-Each repair logs `dotns reservation repaired` with the account, label, row id
-and whether the row was created, updated or unchanged, or `row=landed` (no row
-id) when the name was already there; a listed claim that fails a check logs
-`dotns repair not applied` with the condition and takes the standard path.
-Empty the list once the names are on Asset Hub.
 
 ### Settling pending claims
 

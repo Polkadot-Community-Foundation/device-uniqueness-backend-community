@@ -31,7 +31,6 @@ use crate::{
 use super::error::{FieldError, UsernamesError, UsernamesResult};
 use super::{attest_shape_at, available_digits, claim_state_at, reservation_state};
 
-mod repair;
 mod request;
 
 pub(crate) use request::Dotns;
@@ -188,21 +187,6 @@ pub async fn register(
     let shape = attest_shape_at(&at)?;
     let accepted_version: PayloadVersion = shape.payload_version();
     let mut parsed = validate_register(&value, &state.config, &signature_form, accepted_version)?;
-
-    // Ahead of the reserved-name check and the device gates: the account's
-    // own People reservation must not refuse it, and it spends no device slot.
-    if let Some(response) = repair::repair(
-        &repair::Chains::new(&state, &at),
-        &state.pool,
-        &state.config,
-        &auth.subject,
-        &parsed,
-        time::OffsetDateTime::now_utc().unix_timestamp(),
-    )
-    .await?
-    {
-        return Ok(response);
-    }
 
     let base = claim_state_at(&state, &parsed.username, &at, shape).await?;
     if let Some(reserved) = reserved_name(&parsed) {
