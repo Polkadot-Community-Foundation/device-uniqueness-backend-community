@@ -21,27 +21,9 @@ use crate::chain::dotns::AssetHubAt;
 use crate::chain::dotns::Contracts;
 use crate::chain::people::ReservationState;
 use crate::chain::people::DISCRIMINATORS;
-use crate::signature::{account_signature_form, AccountSignatureForm, DOTNS_PALLET};
 use crate::{check_pallet_call_args, Pallet};
 
 const PALLET: &str = "DotnsGateway";
-
-/// What [`AssetHub::repair_state`] read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RepairState {
-    /// The label of the account's `AccountNames` lite entry, if it has one;
-    /// `reserve_name` refuses an account that has one.
-    pub lite_label: Option<String>,
-    /// Who holds the lite label in `LiteLabelOwner`, if anyone.
-    pub label_owner: Option<[u8; 32]>,
-    /// The dotNS reservation state of the reserved name, `None` when the
-    /// claim reserves none.
-    pub reservation: Option<ReservationState>,
-    /// The signature window `reserve_name` checks `signed_at` against.
-    pub window: ValidityWindow,
-    /// The form the runtime verifies the reservation signature in.
-    pub signature_form: AccountSignatureForm,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidityWindow {
@@ -328,66 +310,6 @@ impl AssetHub {
             .reservation(&at, name)
             .await
             .with_context(|| format!("reading the dotNS reservation state of {name}"))
-    }
-
-    /// What the dotNS repair checks on Asset Hub before it re-queues
-    /// `account`'s reservation of `lite_label`, all at one block: the
-    /// account's `AccountNames` lite entry, the label's `LiteLabelOwner`, the
-    /// dotNS reservation state of `reserved` (when the claim reserves a name),
-    /// the gateway's signature window and the signature form it verifies in.
-    pub(crate) async fn repair_state(
-        &self,
-        account: [u8; 32],
-        lite_label: &str,
-        reserved: Option<&str>,
-    ) -> anyhow::Result<RepairState> {
-        let at = self.client.at_current_block().await?;
-        let names = subxt::dynamic::storage::<_, Value>(PALLET, "AccountNames");
-        let owners = subxt::dynamic::storage::<_, AccountId32>(PALLET, "LiteLabelOwner");
-        let reservation = async {
-            match reserved {
-                Some(name) => {
-                    let contracts = self.dotns_contracts(&at).await?;
-                    contracts
-                        .reservation(&at, name)
-                        .await
-                        .map(Some)
-                        .with_context(|| format!("reading the dotNS reservation state of {name}"))
-                }
-                None => Ok(None),
-            }
-        };
-        let (names, owner, reservation, limits) = tokio::try_join!(
-            async {
-                at.storage()
-                    .try_fetch(names, (AccountId32(account),))
-                    .await
-                    .context("reading DotnsGateway::AccountNames")
-            },
-            async {
-                at.storage()
-                    .try_fetch(owners, (label_key(lite_label),))
-                    .await
-                    .context("reading DotnsGateway::LiteLabelOwner")
-            },
-            reservation,
-            async { Ok(Self::gateway_limits_at(&at).await?) },
-        )?;
-        let lite_label = match names {
-            Some(record) => lite_label_of(&record.decode()?)?,
-            None => None,
-        };
-        let label_owner = match owner {
-            Some(owner) => Some(owner.decode()?.0),
-            None => None,
-        };
-        Ok(RepairState {
-            lite_label,
-            label_owner,
-            reservation,
-            window: limits.window,
-            signature_form: account_signature_form(at.metadata_ref(), DOTNS_PALLET),
-        })
     }
 
     /// The dotNS contracts, resolved at `at` on first use.
@@ -730,27 +652,6 @@ fn discriminators_of(present: BTreeSet<usize>) -> BTreeSet<u8> {
         .collect()
 }
 
-/// The label of a decoded `AccountNames` record's lite entry, if it has one.
-/// A label that is not UTF-8 reads lossily: it then matches no label the
-/// intake allocates.
-fn lite_label_of(record: &Value) -> anyhow::Result<Option<String>> {
-    let lite = record
-        .at("lite")
-        .context("DotnsGateway::AccountNames record has no lite field")?;
-    match &lite.value {
-        ValueDef::Variant(variant) if variant.name == "Some" => {
-            let label = lite
-                .at(0)
-                .and_then(|entry| entry.at("label"))
-                .context("DotnsGateway::AccountNames lite entry has no label")?;
-            let bytes = crate::chain::dotns::wrapped_bytes_of(label)?;
-            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-        }
-        ValueDef::Variant(variant) if variant.name == "None" => Ok(None),
-        _ => anyhow::bail!("DotnsGateway::AccountNames lite field is not an Option: {lite}"),
-    }
-}
-
 fn label_key(lite_label: &str) -> Value {
     Value::from_bytes(lite_label.as_bytes())
 }
@@ -911,85 +812,5 @@ mod tests {
             BTreeSet::from([0, 7, 99]),
             "key i was built for base.{{i:02}}"
         );
-    }
-
-    #[test]
-    fn an_account_names_record_yields_its_lite_label_only_when_lite_is_some() {
-        let record = |lite: Value| {
-            Value::named_composite([
-                ("lite", lite),
-                ("full", Value::unnamed_variant("None", Vec::<Value>::new())),
-            ])
-        };
-        let entry = |label: Value| {
-            Value::named_composite([
-                ("label", label),
-                ("chat", Value::unnamed_variant("None", Vec::<Value>::new())),
-            ])
-        };
-        let some = |label: Value| record(Value::unnamed_variant("Some", [entry(label)]));
-
-        assert_eq!(
-            lite_label_of(&some(Value::from_bytes("alicex.07"))).unwrap(),
-            Some("alicex.07".to_string())
-        );
-        assert_eq!(
-            lite_label_of(&some(Value::unnamed_composite([Value::from_bytes(
-                "alicex.07"
-            )])))
-            .unwrap(),
-            Some("alicex.07".to_string()),
-            "a bounded or newtype label reads through its wrapper"
-        );
-        assert_eq!(
-            lite_label_of(&record(Value::unnamed_variant("None", Vec::<Value>::new()))).unwrap(),
-            None
-        );
-        assert!(lite_label_of(&Value::named_composite([("full", Value::bool(true))])).is_err());
-        assert!(lite_label_of(&record(Value::bool(true))).is_err());
-        assert!(lite_label_of(&some(Value::bool(true))).is_err());
-    }
-
-    /// A `DotnsGateway::AccountNames` value, SCALE-encoded as the chain
-    /// stores it, decoded through the vendored metadata as `repair_state`
-    /// decodes it, so the wrapper depth of the label is the runtime's.
-    #[test]
-    fn a_stored_account_names_record_decodes_against_the_vendored_metadata() {
-        use subxt::ext::codec::{Compact, Encode as _};
-
-        let metadata = chain_types::asset_hub::metadata_arc();
-        let value_ty = metadata
-            .pallet_by_name(PALLET)
-            .and_then(|pallet| pallet.storage())
-            .and_then(|storage| storage.entry_by_name("AccountNames"))
-            .expect("the vendored Asset Hub metadata has DotnsGateway::AccountNames")
-            .value_ty();
-        let decode = |stored: &[u8]| {
-            let mut input = stored;
-            let value = Value::decode_as_type(&mut input, value_ty, metadata.types())
-                .expect("the stored bytes are an AccountNameRecord");
-            assert!(input.is_empty(), "the whole value was consumed");
-            value
-        };
-
-        let label = b"alicex.07";
-        // lite: Some(NameEntry { label: compact length + bytes, chat: None }),
-        // full: None.
-        let mut stored = vec![1u8];
-        Compact(u32::try_from(label.len()).unwrap()).encode_to(&mut stored);
-        stored.extend_from_slice(label);
-        stored.extend_from_slice(&[0, 0]);
-        assert_eq!(
-            lite_label_of(&decode(&stored)).unwrap(),
-            Some("alicex.07".to_string())
-        );
-
-        // lite: None, full: Some(NameEntry { label, chat: Some([7; 65]) }).
-        let mut full_only = vec![0u8, 1];
-        Compact(u32::try_from(label.len()).unwrap()).encode_to(&mut full_only);
-        full_only.extend_from_slice(label);
-        full_only.push(1);
-        full_only.extend_from_slice(&[7; 65]);
-        assert_eq!(lite_label_of(&decode(&full_only)).unwrap(), None);
     }
 }
