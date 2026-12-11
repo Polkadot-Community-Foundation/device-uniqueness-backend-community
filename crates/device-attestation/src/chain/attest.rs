@@ -5,7 +5,7 @@
 //! takes.
 //!
 //! `attest`'s last argument is an optional `LiteConsumerRegistrationParams`.
-//! In the older shape it carries the lite username and an optional reserved
+//! In the older shape it carries the device name and an optional reserved
 //! personhood name, and the consumer signature covers both. Once the runtime
 //! drops usernames from People, the struct is
 //! `{ signature, account, identifier_key }` and the signature covers
@@ -143,7 +143,7 @@ fn consumer_field_names(types: &PortableRegistry, option_type_id: u32) -> Option
 /// declaration is the only way to know which message it signs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PayloadVersion {
-    /// The consumer signature covers the lite username base and the optional
+    /// The consumer signature covers the device name's base and the optional
     /// reserved personhood name. Matches [`AttestShape::WithUsername`].
     V1,
     /// The consumer signature covers `(account, verifier, identifier_key)`
@@ -182,20 +182,26 @@ impl fmt::Display for PayloadVersion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chain_fixtures::People;
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| name.to_string()).collect()
     }
 
     #[test]
-    fn the_vendored_runtime_takes_the_username() {
-        let metadata = chain_types::metadata_arc();
-        let shape = AttestShape::try_from(&*metadata).expect("vendored attest has a known shape");
-        assert_eq!(
-            shape,
-            AttestShape::WithUsername,
-            "the vendored runtime still takes the username in `attest`"
-        );
+    fn the_shape_is_read_from_each_runtime() {
+        for fixture in People::ALL {
+            let expected = if fixture == People::ConsumersOnly {
+                AttestShape::WithoutUsername
+            } else {
+                AttestShape::WithUsername
+            };
+            assert_eq!(
+                AttestShape::try_from(&*fixture.metadata()).unwrap(),
+                expected,
+                "{fixture:?}"
+            );
+        }
     }
 
     #[test]

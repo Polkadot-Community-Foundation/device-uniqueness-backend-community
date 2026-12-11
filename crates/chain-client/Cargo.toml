@@ -33,6 +33,7 @@ test-util = []
 
 [dev-dependencies]
 axum.workspace = true
+chain-fixtures.workspace = true
 jsonrpsee-core = { version = "0.24", features = ["server"] }
 jsonrpsee-server = "0.24"
 serde_json.workspace = true

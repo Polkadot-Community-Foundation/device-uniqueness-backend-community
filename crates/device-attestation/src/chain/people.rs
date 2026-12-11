@@ -5,13 +5,14 @@ use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Context as _;
 use chain_client::storage;
-use chain_types::{people, PeopleConfig};
+use chain_types::PeopleConfig;
+use subxt::dynamic::Value;
 use subxt::{config::RpcConfigFor, utils::AccountId32, OnlineClient};
 use subxt_rpcs::{LegacyRpcMethods, RpcClient};
 
 use crate::chain::attest::AttestShape;
 use crate::chain::registry::Claim;
-use crate::{check_pallet_call_arg_names, extract_call_fields, Pallet};
+use chain_types::contract::Contract;
 
 /// The People Chain client pinned to one block.
 pub type PeopleAt = subxt::client::ClientAtBlock<
@@ -25,19 +26,42 @@ pub(crate) const DISCRIMINATORS: u8 = 100;
 
 const PALLET: &str = "PeopleLite";
 
-/// The pallet that keeps consumer records. Read dynamically, because the
-/// username removal changes `Consumers`' value type, which a vendored storage
-/// address would refuse to read.
+/// The pallet that keeps device names, reservations and consumer records.
 const RESOURCES_PALLET: &str = "Resources";
+
+/// `Resources::UsernameOwnerOf`: a registered name's owner.
+const USERNAME_OWNER_OF: &str = "UsernameOwnerOf";
+
+/// `Resources::UsernameReservationQueue`: the accounts queued for a bare name.
+const USERNAME_RESERVATION_QUEUE: &str = "UsernameReservationQueue";
+
+/// `Resources::MaxReservationQueueLength`: the most accounts a queue takes.
+const MAX_RESERVATION_QUEUE_LENGTH: &str = "MaxReservationQueueLength";
 
 /// The account whose `PeopleLite::AttestationAllowance` key `/readyz` asks
 /// for. Any account works: the probe needs the read served, not a value.
 const HEALTH_PROBE_ACCOUNT: [u8; 32] = [0; 32];
 
-fn owner_key(
-    username: impl AsRef<[u8]>,
-) -> people::runtime_types::bounded_collections::bounded_vec::BoundedVec<u8> {
-    people::runtime_types::bounded_collections::bounded_vec::BoundedVec(username.as_ref().to_vec())
+/// The key of a name in `UsernameOwnerOf` and `UsernameReservationQueue`: its
+/// bytes, which encode as the runtime's bounded byte vector.
+fn owner_key(username: impl AsRef<[u8]>) -> Vec<u8> {
+    username.as_ref().to_vec()
+}
+
+/// A `Resources` entry keyed by name, for batched reads that only ask whether
+/// a key is present and decode no value.
+fn names_entry(entry: &str) -> subxt::storage::DynamicAddress<(Vec<u8>,), Value> {
+    subxt::dynamic::storage(RESOURCES_PALLET, entry)
+}
+
+/// `Resources::MaxReservationQueueLength` at `at`.
+fn queue_capacity(at: &PeopleAt) -> anyhow::Result<u32> {
+    at.constants()
+        .entry(subxt::dynamic::constant::<u32>(
+            RESOURCES_PALLET,
+            MAX_RESERVATION_QUEUE_LENGTH,
+        ))
+        .context("reading Resources::MaxReservationQueueLength")
 }
 
 /// Whether one chain would take a reservation of a bare personhood name: on
@@ -115,41 +139,27 @@ pub struct PeopleChain {
 }
 
 impl PeopleChain {
-    pub async fn connect(url: &str) -> anyhow::Result<Self> {
+    /// Connects, and refuses a runtime that lacks anything in `contracts`
+    /// (see [`crate::chain::contract`]), naming every item that failed.
+    pub async fn connect(url: &str, contracts: &[Contract]) -> anyhow::Result<Self> {
         let connection = chain_client::connect_with_rpc(url).await?;
         let self_ = Self {
             _driver: Some(connection.driver),
             ..Self::from_parts(connection.client, connection.rpc)
         };
-        self_.check_attest_shape().await?;
+        let at = self_.client.at_current_block().await?;
+        chain_types::contract::check_all(at.metadata_ref(), contracts)
+            .with_context(|| format!("People at {url}"))?;
+        // Which shape is live is read again per pass, since the runtime can
+        // upgrade while we run.
+        if let Ok(shape) = AttestShape::try_from(at.metadata_ref()) {
+            tracing::info!(
+                ?shape,
+                payload_version = %shape.payload_version(),
+                "connected People runtime's attest shape"
+            );
+        }
         Ok(self_)
-    }
-
-    /// Refuses to start against a runtime whose `attest` this backend cannot
-    /// build: the arguments must be the vendored ones by name, and the consumer
-    /// registration one of the two shapes [`AttestShape`] knows. Which of the
-    /// two is read again per pass, since the runtime can upgrade while we run.
-    async fn check_attest_shape(&self) -> anyhow::Result<()> {
-        let vendored_call = extract_call_fields(
-            &chain_types::metadata_arc(),
-            PALLET,
-            "attest",
-            /* vendored= */ true,
-        )?;
-        let metadata = self.client.at_current_block().await?.metadata();
-        let call = extract_call_fields(&metadata, PALLET, "attest", /* vendored= */ false)?;
-        check_pallet_call_arg_names(
-            vendored_call.fields.as_slice(),
-            Pallet::PeopleLite,
-            call.fields.as_slice(),
-        )?;
-        let shape = AttestShape::try_from(&*metadata)?;
-        tracing::info!(
-            ?shape,
-            payload_version = %shape.payload_version(),
-            "connected People runtime's attest shape"
-        );
-        Ok(())
     }
 
     pub fn from_parts(client: OnlineClient<PeopleConfig>, rpc: RpcClient) -> Self {
@@ -186,27 +196,15 @@ impl PeopleChain {
     }
 
     /// The node's best block: its number and its canonical hash at that
-    /// number. Read over the legacy RPC, since the client works at finalized
-    /// blocks only.
-    pub async fn best_block(&self) -> anyhow::Result<(u64, subxt::utils::H256)> {
-        use subxt::config::Header as _;
-        let header = self
-            .rpc
-            .chain_get_header(None)
-            .await?
-            .context("the node has no best block")?;
-        let number = header.number();
-        let hash = self
-            .rpc
-            .chain_get_block_hash(Some(number.into()))
-            .await?
-            .with_context(|| format!("no canonical block at best number {number}"))?;
-        Ok((number, hash))
+    /// number (see [`chain_client::best_head`]).
+    pub async fn best_head(&self) -> anyhow::Result<(u64, subxt::utils::H256)> {
+        chain_client::best_head(&self.rpc).await
     }
 
     pub async fn username_owner(&self, full_username: &str) -> anyhow::Result<Option<[u8; 32]>> {
         let at = self.client.at_current_block().await?;
-        let address = people::storage().resources().username_owner_of();
+        let address =
+            subxt::dynamic::storage::<_, AccountId32>(RESOURCES_PALLET, USERNAME_OWNER_OF);
         let owner = at
             .storage()
             .try_fetch(address, (owner_key(full_username),))
@@ -218,29 +216,11 @@ impl PeopleChain {
     }
 
     pub async fn free_balance(&self, account: [u8; 32]) -> anyhow::Result<u128> {
-        let at = self.client.at_current_block().await?;
-        let address = people::storage().system().account();
-        let info = at
-            .storage()
-            .try_fetch(address, (subxt::utils::AccountId32(account),))
-            .await?;
-        match info {
-            Some(value) => Ok(value.decode()?.data.free),
-            None => Ok(0),
-        }
+        chain_client::free_balance(&self.client, account).await
     }
 
     pub async fn attestation_allowance(&self, account: [u8; 32]) -> anyhow::Result<u32> {
-        let at = self.client.at_current_block().await?;
-        let address = people::storage().people_lite().attestation_allowance();
-        let allowance = at
-            .storage()
-            .try_fetch(address, (subxt::utils::AccountId32(account),))
-            .await?;
-        match allowance {
-            Some(value) => Ok(value.decode()?),
-            None => Ok(0),
-        }
+        super::allowance::attestation_allowance(&self.client, PALLET, account).await
     }
 
     pub async fn taken_discriminators(&self, base: &str) -> anyhow::Result<BTreeSet<u8>> {
@@ -250,10 +230,7 @@ impl PeopleChain {
     pub async fn taken_discriminators_at(
         &self,
         base: &str,
-        at: &subxt::client::ClientAtBlock<
-            PeopleConfig,
-            subxt::client::OnlineClientAtBlockImpl<PeopleConfig>,
-        >,
+        at: &PeopleAt,
     ) -> anyhow::Result<BTreeSet<u8>> {
         Ok(self.base_state_at(base, at).await?.taken)
     }
@@ -263,21 +240,12 @@ impl PeopleChain {
         self.base_state_at(base, &at).await
     }
 
-    pub async fn base_state_at(
-        &self,
-        base: &str,
-        at: &subxt::client::ClientAtBlock<
-            PeopleConfig,
-            subxt::client::OnlineClientAtBlockImpl<PeopleConfig>,
-        >,
-    ) -> anyhow::Result<BaseState> {
+    pub async fn base_state_at(&self, base: &str, at: &PeopleAt) -> anyhow::Result<BaseState> {
         let block_hash = at.block_hash();
-        let owners = at
-            .storage()
-            .entry(people::storage().resources().username_owner_of())?;
+        let owners = at.storage().entry(names_entry(USERNAME_OWNER_OF))?;
         let queue = at
             .storage()
-            .entry(people::storage().resources().username_reservation_queue())?;
+            .entry(names_entry(USERNAME_RESERVATION_QUEUE))?;
 
         let mut keys = (0..DISCRIMINATORS)
             .map(|discriminator| {
@@ -304,14 +272,7 @@ impl PeopleChain {
                 Some(bytes) => decode_queue_len(bytes)?,
                 None => 0,
             },
-            queue_capacity: at
-                .constants()
-                .entry(
-                    people::constants()
-                        .resources()
-                        .max_reservation_queue_length(),
-                )
-                .context("reading Resources::MaxReservationQueueLength")?,
+            queue_capacity: queue_capacity(at)?,
         })
     }
 
@@ -319,12 +280,10 @@ impl PeopleChain {
     pub async fn reservation_state(&self, name: &str) -> anyhow::Result<ReservationState> {
         let at = self.client.at_current_block().await?;
         let block_hash = at.block_hash();
-        let owners = at
-            .storage()
-            .entry(people::storage().resources().username_owner_of())?;
+        let owners = at.storage().entry(names_entry(USERNAME_OWNER_OF))?;
         let queue = at
             .storage()
-            .entry(people::storage().resources().username_reservation_queue())?;
+            .entry(names_entry(USERNAME_RESERVATION_QUEUE))?;
         let keys = [
             owners.fetch_key((owner_key(name),))?,
             queue.fetch_key((owner_key(name),))?,
@@ -343,14 +302,7 @@ impl PeopleChain {
                 Some(bytes) => decode_queue_len(bytes)?,
                 None => 0,
             },
-            queue_capacity: at
-                .constants()
-                .entry(
-                    people::constants()
-                        .resources()
-                        .max_reservation_queue_length(),
-                )
-                .context("reading Resources::MaxReservationQueueLength")?,
+            queue_capacity: queue_capacity(&at)?,
         })
     }
 
@@ -373,9 +325,7 @@ impl PeopleChain {
         at: &PeopleAt,
     ) -> anyhow::Result<HashMap<String, [u8; 32]>> {
         let unique: BTreeSet<&str> = names.iter().copied().collect();
-        let entry = at
-            .storage()
-            .entry(people::storage().resources().username_owner_of())?;
+        let entry = at.storage().entry(names_entry(USERNAME_OWNER_OF))?;
         let keys = unique
             .iter()
             .map(|name| entry.fetch_key((owner_key(name),)))
@@ -424,8 +374,7 @@ impl PeopleChain {
         claims: &[Claim<'_>],
         at: &PeopleAt,
     ) -> anyhow::Result<HashMap<String, [u8; 32]>> {
-        let address =
-            subxt::dynamic::storage::<_, subxt::dynamic::Value>(RESOURCES_PALLET, "Consumers");
+        let address = subxt::dynamic::storage::<_, Value>(RESOURCES_PALLET, "Consumers");
         let entry = at.storage().entry(address)?;
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(claims.len());
         for (_, candidate) in claims {
@@ -513,6 +462,201 @@ mod tests {
     #[test]
     fn a_truncated_queue_value_is_an_error_not_a_zero() {
         assert!(decode_queue_len(&[]).is_err());
+    }
+
+    /// Reads against each recorded People runtime, over a mock chain holding
+    /// values encoded as the runtime stores them.
+    mod reads {
+        use super::*;
+        use chain_fixtures::mock::{self, storage_key};
+        use chain_fixtures::People;
+
+        const ALICE: [u8; 32] = [1; 32];
+        const BOB: [u8; 32] = [2; 32];
+
+        /// The runtimes that keep device names in `Resources`.
+        const WITH_NAMES: [People; 3] = [
+            People::NextPeoplePaseo3006000,
+            People::PeoplePolkadot2007001,
+            People::PeoplePolkadot2005003,
+        ];
+
+        async fn chain(fixture: People, state: Vec<(Vec<u8>, Vec<u8>)>) -> PeopleChain {
+            let (client, rpc) = mock::client::<PeopleConfig>(fixture.bytes(), |builder| {
+                mock::storage(builder, state)
+            })
+            .await;
+            PeopleChain::from_parts(client, rpc)
+        }
+
+        fn owner(fixture: People, name: &str, account: [u8; 32]) -> (Vec<u8>, Vec<u8>) {
+            let key = storage_key(
+                &fixture.metadata(),
+                RESOURCES_PALLET,
+                USERNAME_OWNER_OF,
+                (name.as_bytes().to_vec(),),
+            );
+            (key, account.to_vec())
+        }
+
+        fn queued(fixture: People, name: &str, entries: usize) -> (Vec<u8>, Vec<u8>) {
+            let key = storage_key(
+                &fixture.metadata(),
+                RESOURCES_PALLET,
+                USERNAME_RESERVATION_QUEUE,
+                (name.as_bytes().to_vec(),),
+            );
+            (key, queue(entries))
+        }
+
+        fn capacity(fixture: People) -> u32 {
+            let metadata = fixture.metadata();
+            let constant = metadata
+                .pallet_by_name(RESOURCES_PALLET)
+                .and_then(|pallet| pallet.constant_by_name(MAX_RESERVATION_QUEUE_LENGTH))
+                .unwrap();
+            subxt::ext::codec::Decode::decode(&mut constant.value()).unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_names_owner_is_read_from_username_owner_of() {
+            for fixture in WITH_NAMES {
+                let chain = chain(fixture, vec![owner(fixture, "alice.01", ALICE)]).await;
+
+                assert_eq!(
+                    chain.username_owner("alice.01").await.unwrap(),
+                    Some(ALICE),
+                    "{fixture:?}"
+                );
+                assert_eq!(chain.username_owner("bob.01").await.unwrap(), None);
+                assert_eq!(
+                    chain
+                        .username_owners(&["alice.01", "bob.01"])
+                        .await
+                        .unwrap(),
+                    HashMap::from([("alice.01".to_owned(), ALICE)]),
+                    "{fixture:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_base_state_reads_its_discriminators_full_name_and_queue() {
+            for fixture in WITH_NAMES {
+                let chain = chain(
+                    fixture,
+                    vec![
+                        owner(fixture, "alice.00", ALICE),
+                        owner(fixture, "alice.42", BOB),
+                        owner(fixture, "alice", ALICE),
+                        queued(fixture, "alice", 3),
+                        owner(fixture, "bob.07", BOB),
+                    ],
+                )
+                .await;
+
+                assert_eq!(
+                    chain.base_state("alice").await.unwrap(),
+                    BaseState {
+                        taken: BTreeSet::from([0, 42]),
+                        full_name_owned: true,
+                        queue_len: 3,
+                        queue_capacity: capacity(fixture),
+                    },
+                    "{fixture:?}"
+                );
+                assert_eq!(
+                    chain.reservation_state("alice").await.unwrap(),
+                    ReservationState {
+                        personhood_name_unavailable: true,
+                        queue_len: 3,
+                        queue_capacity: capacity(fixture),
+                    },
+                    "{fixture:?}"
+                );
+                assert_eq!(
+                    chain.reservation_state("carol").await.unwrap(),
+                    ReservationState {
+                        personhood_name_unavailable: false,
+                        queue_len: 0,
+                        queue_capacity: capacity(fixture),
+                    },
+                    "{fixture:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_landed_claim_is_read_where_the_runtime_records_it() {
+            let claims: [Claim<'_>; 2] = [("alice.01", ALICE), ("bob.01", BOB)];
+            for fixture in WITH_NAMES {
+                let chain = chain(fixture, vec![owner(fixture, "alice.01", BOB)]).await;
+                assert_eq!(
+                    chain.registered_owners(&claims).await.unwrap(),
+                    HashMap::from([("alice.01".to_owned(), BOB)]),
+                    "{fixture:?}: the name's owner, whoever it is"
+                );
+            }
+
+            let fixture = People::ConsumersOnly;
+            let consumer = storage_key(
+                &fixture.metadata(),
+                RESOURCES_PALLET,
+                "Consumers",
+                (AccountId32(BOB),),
+            );
+            let chain = chain(fixture, vec![(consumer, vec![0])]).await;
+            assert_eq!(
+                chain.registered_owners(&claims).await.unwrap(),
+                HashMap::from([("bob.01".to_owned(), BOB)]),
+                "a candidate with a consumer record"
+            );
+        }
+
+        #[tokio::test]
+        async fn balance_and_allowance_are_read_by_account() {
+            use subxt::ext::codec::Encode as _;
+
+            for fixture in People::ALL {
+                let metadata = fixture.metadata();
+                // `AccountInfo { nonce, consumers, providers, sufficients,
+                // data: AccountData { free, reserved, frozen, flags } }`.
+                let info = (
+                    5_u32,
+                    0_u32,
+                    1_u32,
+                    0_u32,
+                    (1_234_u128, 0_u128, 0_u128, 1_u128 << 127),
+                )
+                    .encode();
+                let account = storage_key(&metadata, "System", "Account", (AccountId32(ALICE),));
+                let allowance = storage_key(
+                    &metadata,
+                    PALLET,
+                    "AttestationAllowance",
+                    (AccountId32(ALICE),),
+                );
+                let chain =
+                    chain(fixture, vec![(account, info), (allowance, 7_u32.encode())]).await;
+
+                assert_eq!(
+                    chain.free_balance(ALICE).await.unwrap(),
+                    1_234,
+                    "{fixture:?}"
+                );
+                assert_eq!(chain.free_balance(BOB).await.unwrap(), 0, "{fixture:?}");
+                assert_eq!(
+                    chain.attestation_allowance(ALICE).await.unwrap(),
+                    7,
+                    "{fixture:?}"
+                );
+                assert_eq!(
+                    chain.attestation_allowance(BOB).await.unwrap(),
+                    0,
+                    "{fixture:?}"
+                );
+            }
+        }
     }
 
     #[test]

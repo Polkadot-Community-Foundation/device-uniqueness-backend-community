@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-build = "../chain-types/build.rs"
 autobins = false
 
 # invite-tickets is a library (domain: the invitation-ticket keypair pool +
@@ -50,6 +49,8 @@ time = "0.3"
 rand = "0.8"
 
 [dev-dependencies]
+chain-fixtures.workspace = true
+scale-info.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 base64 = "0.22"

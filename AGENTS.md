@@ -30,53 +30,64 @@ If a change makes a doc wrong, fix the doc (or flag the drift) in the same chang
 
 ## Workspace
 
-Twelve crates today (plans may add more independently-deployable service crates):
+Thirteen crates today (plans may add more independently-deployable service crates):
 
 - `dub` — **the single deployable binary**. Every service and worker is a *role* of this one
-  process (`dub --role device-attestation-api`; `dub --list-roles` prints them — eight on a `testnet`
-  build, six on `polkadot` — and `--list-merged-roles` the
+  process (`dub --role device-attestation-api`; `dub --list-roles` prints all eight
+  — and `--list-merged-roles` the
   small topology's `all-in-one`). Process wiring only, no
   domain logic: each role module holds that service's former `main` body and enters the service
   crate through its library `routes()` / `run()`. Also serves `--healthcheck` (a GET on this
   container's own `/readyz`, so an image needs no `curl`) and `GET /api/v1/version` (`src/version.rs`,
-  merged onto every HTTP role; it is here, not in `http-common`, so a new `DUB_GIT_COMMIT` recompiles
+  merged onto every HTTP role, with the live People `spec_name` where the role holds a People
+  connection; it is here, not in `http-common`, so a new `DUB_GIT_COMMIT` recompiles
   only `dub`). Adding a role means adding it to
   `ROLES` **and** to compose — `scripts/verify_role_split.sh` fails if those disagree. Also holds `src/routes.rs`, **the route table**: the ownership map that
   `gateway/Caddyfile` proxies, in Rust, which `--role all-in-one` serves so a consumer can run the
   whole API with no edge. `all-in-one` is accepted by `--role` but deliberately **absent from
   `--list-roles`** (it holds every secret in one process), so the gate rejects it in any manifest.
-  **Two topologies**: standard (eight workloads, six on `polkadot`) and small (`all-in-one` + the
-  three workers, two on `polkadot`). They
+  **Two topologies**: standard (eight workloads, six on polkadot-test, whose People runtime has no
+  `ProofOfInk`) and small (`all-in-one` + the three workers, two on polkadot-test). They
   are mutually exclusive and the compose file here runs the standard one —
   `docs/architecture.md` "Deployment topologies" has the threat model,
   `docs/operations.md` "Choosing a topology" the operator view.
-- `chain-types` — generated People Chain type surface (subxt codegen), from the vendored
-  `metadata/metadata.<network>.scale` that `DUB_NETWORK` selects. Its `build.rs` is **the** network
-  switch: `invite-tickets`, `dub` and `apidoc-gen` name it as their own `build =` script, and it
-  emits `cfg(dub_network = "…")` plus `cfg(invite_tickets)` (`testnet`, not `polkadot`). Two values,
-  because two People runtimes — `testnet` is paseo-next-v2, `polkadot` is polkadot-test. Gate
-  network-specific code on those cfgs; never read `DUB_NETWORK` at runtime.
+- `chain-types` — what the services share about the chains: the subxt configs (`PeopleConfig`,
+  `AssetHubConfig`) and the transaction-extension tuples they sign with. **No generated API and no
+  vendored metadata**: every read and call resolves by name against the live runtime
+  (`subxt::dynamic` plus local `DecodeAsType` types), so one build serves every network, and the
+  deployment's endpoints pick it. Never key behaviour on a network name or `spec_name`
+  (paseo-next-v2 and previewnet report the same one); detect a runtime's shape from its metadata.
+  Also holds `contract`: the types a role's chain contract is written in, the
+  boot-time check, and the transaction-extension coverage check. The contracts
+  themselves live in the service crates, beside the code that reads or calls the
+  items; anything new a change reads or calls goes into its role's contract in
+  the same change.
 - `chain-client` — reconnecting People Chain connection + the chain signing key (`ChainSigner`: an sr25519 `WriterSigner` from a secret, or a Cloud KMS Ed25519 key version); product-agnostic transport shared by the services.
 - `jwt-verify` — the cross-service auth contract: JWKS parsing, Ed25519 signing and verification, claims. It holds **both** halves, but only `device-attestation` is given `JWT_ED25519_SECRET`, so it is the only process that can construct the issuer; every other service builds a verifier from public key material alone. (The crate name predates the issuer moving in.)
-- `http-common` — shared axum primitives: the one JSON error envelope every service renders (`{error}`, plus a `fields` array of `{field, message}` on per-field validation failures), the JWT extractor, rate limiter, health, middleware stack, and fail-fast env helpers; consumed by invite-tickets. Also holds the two things **every** process installs: the metrics exporter (`metrics::spawn`) and the log subscriber (`telemetry::init`).
+- `http-common` — shared axum primitives: the one JSON error envelope every service renders (`{error}`, plus a `fields` array of `{field, message}` on per-field validation failures), the JWT extractor, rate limiter, health, middleware stack, the `bearer_jwt` OpenAPI scheme every `ApiDoc` installs (`openapi::BearerJwt`), Google service-account access tokens (`google`, for Play Integrity and FCM), and fail-fast env helpers; consumed by device-attestation, invite-tickets, turn, notifications and username-indexer. Also holds the two things **every** process installs: the metrics exporter (`metrics::spawn`) and the log subscriber (`telemetry::init`).
 - `device-attestation` — the device attestation service (lib + the `voucher-mint` CLI; roles `device-attestation-api`, `device-attestation-chain-writer`, and the `registration-queue` advancer — with `QUEUE_ENABLED` on, its promotion is the only queue exit: down, claims park as `QUEUED` and the writer raises a stranded-queue warning).
 - `username-indexer` — username indexer + search service.
-- `invite-tickets` — synchronous invitation-credential claim service, the route the shipping apps call (lib; roles `invite-tickets-api` and `invite-tickets-pool`).
+- `invite-tickets` — synchronous invitation-credential claim service, the route the shipping apps call (lib; roles `invite-tickets-api` and `invite-tickets-pool`). `all-in-one` mounts it only when `INVITE_TICKETS_DATABASE_URL` is set.
 - `turn` — stateless TURN credential issuer over a selectable provider (`TURN_PROVIDER`): **Cloudflare Realtime TURN** (default — one credential fetched per request, last good response cached for the duration of an outage) or a self-hosted **coturn** relay (credential computed locally from a shared HMAC secret). Only the selected provider's env vars are read, and setting `TURN_SECRET` while the provider is `cloudflare` is refused at boot. Lib; role `turn-api`. No DB; when proof issuance is enabled, each environment's process maintains a read-only root cache from its own People Chain.
 - `notifications` — thin `/api/v1/notify` relay (verify-only Ed25519 JWT, stateless, DB-free, per-subject rate limited; role `notify-relay`) with optional iOS APNs + Android FCM providers.
 - `apidoc-gen` — dev-only tool (not deployed) that renders the committed API reference from the service crates' `#[utoipa::path]` annotations. Run via `just openapi`.
 - `routegen` — dev-only tool (not deployed) that renders the committed edge config from `dub`'s route table. Run via `just routes`.
+- `chain-fixtures` — test-only (a dev-dependency, never in a binary): recorded People and Asset Hub
+  metadata, one per runtime shape the services branch on (`People::ALL`, `AssetHub::ALL`), and
+  `mock::client`, an `OnlineClient` over a mock RPC that runs offline. A test that depends on a
+  runtime's shape names the fixture with that shape, or loops over `ALL`. Two shapes are derived in
+  code from a recorded blob (`People::ConsumersOnly`, which no chain runs yet, and
+  `AssetHub::LimitsInStorage`, the gateway limits in an unset `Optional` entry). The crate docs hold
+  the command that records a blob; add one only when a test needs a shape the others lack.
 
 Each service's boundary, persistence, endpoints, and data-flow invariants are in `docs/architecture.md`.
 
 ## Commands
 
 - `just check` — the fast offline gate: fmt `--check` + `clippy -D warnings` + `cargo test --workspace`.
-  It checks **one** network build (`DUB_NETWORK`, default `testnet`). CI runs it for both, so
-  run `DUB_NETWORK=polkadot just check` too when touching anything invite-tickets or
-  chain-types.
-- `just test-live-db` (also `just test-live`) — the deterministic Postgres gate: 13 suites / 46 ignored tests against a per-run isolated Compose project. CI runs it after `just check`; run both before declaring done.
+- `just test-live-db` (also `just test-live`) — the deterministic Postgres gate: 13 suites / 55 ignored tests against a per-run isolated Compose project. CI runs it after `just check`; run both before declaring done.
 - `just test-live-chain` — optional Postgres + live People Chain suites; external RPC availability keeps it outside the merge/release gate.
+- `just chain-contract` — every role's chain contract (`dub::chain_contracts`) against the chains `PEOPLE_RPC_URL` / `ASSET_HUB_RPC_URL` name, without starting a role; `CHAIN_CONTRACT_SKIP_ROLES` drops roles the deployment does not run. The nightly `chain-contract` workflow runs it per reference deployment (paseo-next-v2, previewnet, polkadot-test); also outside the merge gate. A new role goes into `dub::chain_contracts::every_role()` or `CHAIN_FREE_ROLES` — a test fails until it does.
 - `just test-live-providers` — optional credentialed APNs/FCM smokes; runs only the providers configured in the environment and fails if neither is configured.
 - `just coverage-db` — canonical deterministic coverage (offline + Postgres). `just coverage-full` additionally merges the optional live-chain suites.
 - `just run` / `just run-writer` / `just run-notify` — run a role locally (`cargo run -p dub -- --role <name>`).
@@ -98,14 +109,15 @@ Each service's boundary, persistence, endpoints, and data-flow invariants are in
   **Publishing** is `image.yml` alone, to `docker.io/paritytech/device-uniqueness-backend`
   (overridable with the `PUBLIC_IMAGE_REPO` repository variable, which `release.yml` also probes;
   `DOCKERHUB_USER`/`DOCKERHUB_PASSWORD` secrets). Its `plan` job picks the lane from the event: a
-  PR builds `testnet`/amd64 and pushes nothing; a push to `main` pushes the **commit image**
-  `YYYYMMDD-HHMMSS-<shortsha>` (`testnet`, amd64 + arm64) — that shape is what Parity's internal
+  PR builds amd64 and pushes nothing; a push to `main` pushes the **commit image**
+  `YYYYMMDD-HHMMSS-<shortsha>` (amd64 + arm64) — that shape is what Parity's internal
   deployment promotes on, so nothing else may mint it; a `v*` tag push pushes the **release
-  images** `<tag>-<network>` for both networks and both architectures; a `workflow_dispatch`
-  (`tag`, `ref`, `network`) builds any ref under any other tag. Every pushing lane pushes by digest
-  and joins a manifest list per network, then inspects what was published (one binary, `dub`
-  entrypoint, no `CMD`, the network's role count). The registry build cache lives at
-  `buildcache-main-<network>-<arch>` and only `main` writes it.
+  image** `<tag>` for both architectures, also tagged `<tag>-testnet` and `<tag>-polkadot` (the
+  names releases had while each network had its own image; they will be dropped); a
+  `workflow_dispatch` (`tag`, `ref`) builds any ref under any other tag. The image is the same for
+  every network. Every pushing lane pushes by digest and joins one manifest list, then inspects
+  what was published (one binary, `dub` entrypoint, no `CMD`, eight roles). The registry build
+  cache lives at `buildcache-main-<arch>` and only `main` writes it.
 - Config gates, both in `check.yml` and reachable as `just verify-config`:
   `verify_compose_boundaries.sh` (compose secret allowlists) and `verify_role_split.sh` (one image,
   every service's `--role`, plus the release exporter shape).
@@ -113,14 +125,13 @@ Each service's boundary, persistence, endpoints, and data-flow invariants are in
   section to `CHANGELOG.md`, merge, tag `vX.Y.Z`, then dispatch `release.yml` manually. The workflow
   refuses a tag that disagrees with either the manifest or the changelog. Pushing the tag (with
   git — a tag created through the API starts no workflow) starts `image.yml`, which publishes the
-  `<tag>-<network>` images; let it finish before dispatching `release.yml`, which pins the compose
-  bundle to them only when they are pullable and otherwise ships a bundle that builds from source.
-  **Record the runtime versions in that changelog section** — one row per network
-  (`testnet` → `next-people-paseo`, `polkadot` → `people-polkadot`, with each blob's
-  `spec_version`) — because a release ships a build per network and the notes are generated from
-  that section, so this is the only place they are written. The current values are the
-  `KNOWN_RUNTIMES` / `VENDORED_VERSION` entries in `crates/chain-types/src/lib.rs`, which move when
-  a metadata blob is refreshed.
+  `<tag>` image; let it finish before dispatching `release.yml`, which pins the compose bundles
+  (one preset per reference deployment, paseo-next-v2 and polkadot-test) to it only when it is
+  pullable and otherwise ships bundles that build from source. **Record the runtimes the release
+  was tested against in that changelog section** — the People and Asset Hub `spec_name` /
+  `spec_version` per deployment from the last green `chain-contract` run (its summary lists
+  them; dispatch it on the release commit if the last run is stale) — because the notes are
+  generated from that section, so this is the only place they are written.
 - `just dev-secrets` — write a fresh JWT seed + public key (and a `TURN_SECRET` under `coturn`) into `.env`, creating it from `.env.example` if missing; also replaces values an older `.env.example` published. `--force` rotates.
 - Local stack: `docker network create dub-edge` once, `just dev-secrets`, then `docker compose up`
   (Postgres + `device-attestation-api` + `device-attestation-chain-writer` + `username-indexer` + its own Postgres).

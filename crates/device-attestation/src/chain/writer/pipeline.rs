@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use super::dotns::{mark, sign, Dotns, Signed, DOTNS_TX_MORTALITY_BLOCKS};
-use super::engine::{Cx, Drain, FINALIZE_TIMEOUT, SIGNING_BACKOFF_SECS};
+use super::engine::{Cx, Drain, OwnerRead, FINALIZE_TIMEOUT, SIGNING_BACKOFF_SECS};
 use super::error::{Op, WriterError};
 use super::events::{verdict, Verdict};
 use super::failure::{self, Failure, Refusal, Refused};
@@ -489,11 +489,8 @@ async fn broadcast(
             let failure = Failure::Refused(refusal);
             drain.fence = Some(tx_hash);
             let done = if let [(r, candidate)] = rows {
-                let observed = chain
-                    .owner((r.full_username.as_str(), *candidate))
-                    .await
-                    .ok()
-                    .flatten();
+                let observed =
+                    OwnerRead::of(chain.owner((r.full_username.as_str(), *candidate)).await);
                 drain
                     .settle(cx, r, *candidate, observed, &failure, &reason)
                     .await
@@ -760,11 +757,8 @@ async fn record_verdict(
             }
             Verdict::Single(Err(reason)) => {
                 for (r, candidate) in rows {
-                    let observed = chain
-                        .owner((r.full_username.as_str(), *candidate))
-                        .await
-                        .ok()
-                        .flatten();
+                    let observed =
+                        OwnerRead::of(chain.owner((r.full_username.as_str(), *candidate)).await);
                     drain
                         .settle(cx, r, *candidate, observed, &Failure::Other, &reason)
                         .await?;
@@ -1417,7 +1411,8 @@ mod tests {
 
     #[test]
     fn an_unanswered_probe_holds_the_lane_past_its_own_length() {
-        let link = super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32]);
+        let link =
+            super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32], false);
         let mut drain: Drain<Dotns> = Drain::new(3, link);
         drain.pipe = Pipeline::new(4, Duration::from_secs(2), None);
         drain.pipe.unknown_run = BREAKER_AFTER + 1;
@@ -1459,7 +1454,8 @@ mod tests {
 
     #[test]
     fn a_signing_failure_holds_new_broadcasts_for_the_signing_backoff() {
-        let link = super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32]);
+        let link =
+            super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32], false);
         let mut drain: Drain<Dotns> = Drain::new(3, link);
         drain.pipe = Pipeline::new(4, Duration::from_secs(2), None);
         assert_eq!(hold(&drain), None);
@@ -1479,7 +1475,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_watch_that_panics_is_no_longer_followed() {
-        let link = super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32]);
+        let link =
+            super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32], false);
         let mut drain: Drain<Dotns> = Drain::new(3, link);
         drain.pipe = Pipeline::new(4, Duration::from_secs(2), None);
         drain.nonce = Some(9);
