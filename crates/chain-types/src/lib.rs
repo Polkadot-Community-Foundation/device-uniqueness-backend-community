@@ -1,125 +1,20 @@
 // Copyright (C) 2026 Parity Technologies (UK) Ltd.
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Generated People Chain types for the network this build targets.
+//! What the services share about the chains they talk to: one subxt config per
+//! chain family ([`PeopleConfig`], [`AssetHubConfig`]), the transaction-extension
+//! tuples they sign with, and [`contract`], the items each role relies on.
 //!
-//! The network is chosen at **build time** by `DUB_NETWORK` (see `build.rs`):
-//! `testnet` (the default — paseo-next-v2) or
-//! `polkadot` (polkadot-test). Each has its own vendored blob,
-//! `metadata/metadata.<network>.scale`. Refresh one with:
-//! `subxt metadata --url <people-rpc> --pallets <pallets> -f bytes -o crates/chain-types/metadata/metadata.<network>.scale`
-//! where `<pallets>` is `System,Balances,Utility,Proxy,People,PeopleLite,Resources,Members`,
-//! plus `Game,ProofOfInk` on `testnet`; the `polkadot` runtime dropped them.
+//! Nothing here is generated from a runtime's metadata, and no metadata ships in
+//! the binary. Every read and call resolves by name against the metadata of the
+//! chain the process connects to, and [`contract`] checks at connect that the
+//! items a role uses are there. The same build serves every network.
 
 use subxt::config::transaction_extensions as tx_ext;
-#[allow(clippy::all, missing_docs, rustdoc::all)]
-#[cfg_attr(
-    dub_network = "testnet",
-    subxt::subxt(runtime_metadata_path = "metadata/metadata.testnet.scale")
-)]
-#[cfg_attr(
-    dub_network = "polkadot",
-    subxt::subxt(runtime_metadata_path = "metadata/metadata.polkadot.scale")
-)]
-pub mod people {}
 
-pub mod asset_hub {
-
-    static METADATA_BYTES: &[u8] = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/metadata/ah.",
-        env!("DUB_NETWORK"),
-        ".scale"
-    ));
-
-    /// The vendored metadata [`people`] is generated from, decoded once.
-    static METADATA: std::sync::LazyLock<subxt::metadata::ArcMetadata> =
-        std::sync::LazyLock::new(|| {
-            std::sync::Arc::new(
-                subxt::Metadata::decode_from(METADATA_BYTES)
-                    .expect("vendored People Chain metadata decodes"),
-            )
-        });
-
-    /// subxt's own error-decoding entry point
-    pub fn metadata_arc() -> subxt::metadata::ArcMetadata {
-        METADATA.clone()
-    }
-}
+pub mod contract;
 
 pub use subxt;
-
-/// The network this build targets.
-pub const NETWORK: &str = env!("DUB_NETWORK");
-
-/// The vendored blob [`people`] is generated from, relative to the workspace root.
-pub const METADATA_FILE: &str = concat!(
-    "crates/chain-types/metadata/metadata.",
-    env!("DUB_NETWORK"),
-    ".scale"
-);
-
-static METADATA_BYTES: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/metadata/metadata.",
-    env!("DUB_NETWORK"),
-    ".scale"
-));
-
-/// The vendored metadata [`people`] is generated from, decoded once.
-static METADATA: std::sync::LazyLock<subxt::metadata::ArcMetadata> =
-    std::sync::LazyLock::new(|| {
-        std::sync::Arc::new(
-            subxt::Metadata::decode_from(METADATA_BYTES)
-                .expect("vendored People Chain metadata decodes"),
-        )
-    });
-
-/// subxt's own error-decoding entry point
-pub fn metadata_arc() -> subxt::metadata::ArcMetadata {
-    METADATA.clone()
-}
-
-/// Vendored spec_version for people-chain. Asset Hub is dynamically generated
-/// so doesn't need this.
-pub fn vendored_spec_version() -> u32 {
-    static SPEC_VERSION: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
-        use subxt::ext::scale_decode::DecodeAsType as _;
-
-        let metadata = metadata_arc();
-        let version = metadata
-            .pallet_by_name("System")
-            .and_then(|pallet| pallet.constant_by_name("Version"))
-            .expect("vendored metadata carries System::Version");
-        people::runtime_types::sp_version::RuntimeVersion::decode_as_type(
-            &mut version.value(),
-            version.ty(),
-            metadata.types(),
-        )
-        .expect("System::Version decodes as a RuntimeVersion")
-        .spec_version
-    });
-    *SPEC_VERSION
-}
-
-/// The SS58 prefix of the People runtime this build targets, read from its
-/// vendored metadata. Accounts are addressed by it across the product, also
-/// where they are read from Asset Hub, whose own prefix can differ (0 against
-/// People's 42 on `testnet`).
-pub fn people_ss58_prefix() -> u16 {
-    static PREFIX: std::sync::LazyLock<u16> = std::sync::LazyLock::new(|| {
-        use subxt::ext::scale_decode::DecodeAsType as _;
-
-        let metadata = metadata_arc();
-        let prefix = metadata
-            .pallet_by_name("System")
-            .and_then(|pallet| pallet.constant_by_name("SS58Prefix"))
-            .expect("vendored metadata carries System::SS58Prefix");
-        u16::decode_as_type(&mut prefix.value(), prefix.ty(), metadata.types())
-            .expect("System::SS58Prefix decodes as a u16")
-    });
-    *PREFIX
-}
 
 macro_rules! delegating_config {
     ($(#[$meta:meta])* $name:ident => $extensions:ident) => {
@@ -301,6 +196,35 @@ extrinsic_params_builder! {
     )
 }
 
+/// Checks that [`PeopleTransactionExtensions`] covers every transaction
+/// extension the People runtime in `metadata` requires (see
+/// [`contract::check_extensions`]).
+///
+/// # Errors
+///
+/// [`contract::ExtensionsError`] naming each extension the tuple lacks.
+pub fn check_people_extensions(
+    metadata: &subxt::Metadata,
+) -> Result<(), contract::ExtensionsError> {
+    contract::check_extensions::<PeopleTransactionExtensions<PeopleConfig>>("People", metadata)
+}
+
+/// Checks that [`AssetHubTransactionExtensions`] covers every transaction
+/// extension the Asset Hub runtime in `metadata` requires (see
+/// [`contract::check_extensions`]).
+///
+/// # Errors
+///
+/// [`contract::ExtensionsError`] naming each extension the tuple lacks.
+pub fn check_asset_hub_extensions(
+    metadata: &subxt::Metadata,
+) -> Result<(), contract::ExtensionsError> {
+    contract::check_extensions::<AssetHubTransactionExtensions<AssetHubConfig>>(
+        "Asset Hub",
+        metadata,
+    )
+}
+
 pub trait NoopName {
     const NAME: &'static str;
     const VALUE: &'static [u8] = &[];
@@ -402,17 +326,6 @@ noop_names! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subxt::storage::Address as _;
-
-    #[test]
-    fn the_people_ss58_prefix_is_the_networks_own() {
-        let expected = if NETWORK == "testnet" { 42 } else { 0 };
-        assert_eq!(
-            people_ss58_prefix(),
-            expected,
-            "paseo-next-v2 People uses 42, polkadot-test People 0"
-        );
-    }
 
     const TUPLE_EXTENSIONS: &[&str] = &[
         "UnitTransactionExtension",
@@ -465,392 +378,78 @@ mod tests {
         "StorageWeightReclaim",
     ];
 
-    struct KnownRuntime {
-        env: &'static str,
-        spec_name: &'static str,
-        spec_version: u32,
-        tuple: &'static [&'static str],
-        extensions: &'static [&'static str],
+    /// Every fixture, with the tuple that signs for its chain.
+    fn every_runtime() -> Vec<(
+        String,
+        subxt::metadata::ArcMetadata,
+        &'static [&'static str],
+    )> {
+        let people = chain_fixtures::People::ALL
+            .map(|fixture| (format!("{fixture:?}"), fixture.metadata(), TUPLE_EXTENSIONS));
+        let asset_hub = chain_fixtures::AssetHub::ALL.map(|fixture| {
+            (
+                format!("{fixture:?}"),
+                fixture.metadata(),
+                ASSET_HUB_TUPLE_EXTENSIONS,
+            )
+        });
+        people.into_iter().chain(asset_hub).collect()
     }
 
-    const PEOPLE_V3004_EXTENSIONS: &[&str] = &[
-        "UnitTransactionExtension",
-        "VerifyMultiSignature",
-        "AsPerson",
-        "AsProofOfInkParticipant",
-        "ScoreAsParticipant",
-        "GameAsInvited",
-        "PeopleLiteAuth",
-        "AsMember",
-        "AsCoinage",
-        "AsResources",
-        "HonourAuth",
-        "AuthorizeCall",
-        "RestrictOrigins",
-        "CheckNonZeroSender",
-        "CheckSpecVersion",
-        "CheckTxVersion",
-        "CheckGenesis",
-        "CheckMortality",
-        "CheckNonce",
-        "CheckWeight",
-        "ChargeAssetTxPayment",
-        "CheckMetadataHash",
-        "StorageWeightReclaim",
-    ];
-
-    /// What `next-people-paseo` 3000000 declares, in order.
-    const PEOPLE_V3_EXTENSIONS: &[&str] = &[
-        "UnitTransactionExtension",
-        "VerifyMultiSignature",
-        "AsPerson",
-        "AsProofOfInkParticipant",
-        "ScoreAsParticipant",
-        "GameAsInvited",
-        "PeopleLiteAuth",
-        "AsMember",
-        "AsCoinage",
-        "AsResources",
-        "HonourAuth",
-        "AuthorizeCall",
-        "RestrictOrigins",
-        "CheckNonZeroSender",
-        "CheckSpecVersion",
-        "CheckTxVersion",
-        "CheckGenesis",
-        "CheckMortality",
-        "CheckNonce",
-        "CheckWeight",
-        "ChargeAssetTxPayment",
-        "StorageWeightReclaim",
-    ];
-
-    /// What `people-polkadot` 2005000 declares, in order (extension version 1,
-    /// the one subxt encodes with). Game and ProofOfInk are gone, and with
-    /// them their gates; `CheckMetadataHash` is new.
-    const PEOPLE_POLKADOT_2005000_EXTENSIONS: &[&str] = &[
-        "UnitTransactionExtension",
-        "VerifyMultiSignature",
-        "AsPerson",
-        "PeopleLiteAuth",
-        "AsMember",
-        "AsCoinage",
-        "AsResources",
-        "RestrictOrigins",
-        "AuthorizeCall",
-        "CheckNonZeroSender",
-        "CheckSpecVersion",
-        "CheckTxVersion",
-        "CheckGenesis",
-        "CheckMortality",
-        "CheckNonce",
-        "CheckWeight",
-        "ChargeAssetTxPayment",
-        "CheckMetadataHash",
-        "StorageWeightReclaim",
-    ];
-
-    /// What `next-asset-hub-paseo` 3000000 declares, in order. `AsRingAlias`
-    /// is gone and `AsScarcity` took its place; the tuple carries both,
-    /// because the runtimes below are still in the list.
-    const ASSET_HUB_V3_EXTENSIONS: &[&str] = &[
-        "UnitTransactionExtension",
-        "AsScarcity",
-        "AuthorizeCall",
-        "AsPgas",
-        "AsDotnsGateway",
-        "RestrictOrigins",
-        "CheckNonZeroSender",
-        "CheckSpecVersion",
-        "CheckTxVersion",
-        "CheckGenesis",
-        "CheckMortality",
-        "CheckNonce",
-        "CheckWeight",
-        "ChargeAssetTxPayment",
-        "CheckMetadataHash",
-        "EthSetOrigin",
-        "StorageWeightReclaim",
-    ];
-
-    /// What `statemint` 2005000 (the polkadot-test Asset Hub) declares, in
-    /// order (extension version 1). New against the Paseo Asset Hubs:
-    /// `VerifyMultiSignature` and `PrevalidateAttests`; `AsScarcity` is gone.
-    const ASSET_HUB_POLKADOT_2005000_EXTENSIONS: &[&str] = &[
-        "UnitTransactionExtension",
-        "VerifyMultiSignature",
-        "AuthorizeCall",
-        "AsPgas",
-        "AsDotnsGateway",
-        "RestrictOrigins",
-        "CheckNonZeroSender",
-        "CheckSpecVersion",
-        "CheckTxVersion",
-        "CheckGenesis",
-        "CheckMortality",
-        "CheckNonce",
-        "CheckWeight",
-        "ChargeAssetTxPayment",
-        "PrevalidateAttests",
-        "CheckMetadataHash",
-        "EthSetOrigin",
-        "StorageWeightReclaim",
-    ];
-
-    const ASSET_HUB_V3004_EXTENSIONS: &[&str] = &[
-        "UnitTransactionExtension",
-        "VerifyMultiSignature",
-        "AsScarcity",
-        "AuthorizeCall",
-        "AsPgas",
-        "AsDotnsGateway",
-        "RestrictOrigins",
-        "CheckNonZeroSender",
-        "CheckSpecVersion",
-        "CheckTxVersion",
-        "CheckGenesis",
-        "CheckMortality",
-        "CheckNonce",
-        "CheckWeight",
-        "ChargeAssetTxPayment",
-        "PrevalidateAttests",
-        "CheckMetadataHash",
-        "EthSetOrigin",
-        "StorageWeightReclaim",
-    ];
-
-    /// Every runtime a deployment is known to have talked to. The tuples are
-    /// the union of these sets, not a snapshot of the newest one: an entry
-    /// stays here — and its gate stays in the tuple — so that a binary
-    /// pointed at a node that has not upgraded yet can still sign.
-    const KNOWN_RUNTIMES: &[KnownRuntime] = &[
-        KnownRuntime {
-            env: "polkadot-test",
-            spec_name: "people-polkadot",
-            spec_version: 2_005_003,
-            tuple: TUPLE_EXTENSIONS,
-            extensions: PEOPLE_POLKADOT_2005000_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "polkadot-test asset hub",
-            spec_name: "statemint",
-            spec_version: 2_005_003,
-            tuple: ASSET_HUB_TUPLE_EXTENSIONS,
-            extensions: ASSET_HUB_POLKADOT_2005000_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "polkadot-test",
-            spec_name: "people-polkadot",
-            spec_version: 2_005_000,
-            tuple: TUPLE_EXTENSIONS,
-            extensions: PEOPLE_POLKADOT_2005000_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "polkadot-test asset hub",
-            spec_name: "statemint",
-            spec_version: 2_005_000,
-            tuple: ASSET_HUB_TUPLE_EXTENSIONS,
-            extensions: ASSET_HUB_POLKADOT_2005000_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2",
-            spec_name: "next-people-paseo",
-            spec_version: 3_006_000,
-            tuple: TUPLE_EXTENSIONS,
-            extensions: PEOPLE_V3004_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2 asset hub",
-            spec_name: "next-asset-hub-paseo",
-            spec_version: 3_006_000,
-            tuple: ASSET_HUB_TUPLE_EXTENSIONS,
-            extensions: ASSET_HUB_V3004_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2",
-            spec_name: "next-people-paseo",
-            spec_version: 3_005_000,
-            tuple: TUPLE_EXTENSIONS,
-            extensions: PEOPLE_V3004_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2 asset hub",
-            spec_name: "next-asset-hub-paseo",
-            spec_version: 3_005_000,
-            tuple: ASSET_HUB_TUPLE_EXTENSIONS,
-            extensions: ASSET_HUB_V3004_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2",
-            spec_name: "next-people-paseo",
-            spec_version: 3_004_000,
-            tuple: TUPLE_EXTENSIONS,
-            extensions: PEOPLE_V3004_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2 asset hub",
-            spec_name: "next-asset-hub-paseo",
-            spec_version: 3_004_000,
-            tuple: ASSET_HUB_TUPLE_EXTENSIONS,
-            extensions: ASSET_HUB_V3004_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2",
-            spec_name: "next-people-paseo",
-            spec_version: 3_003_000,
-            tuple: TUPLE_EXTENSIONS,
-            extensions: PEOPLE_V3_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2",
-            spec_name: "next-people-paseo",
-            spec_version: 3_002_000,
-            tuple: TUPLE_EXTENSIONS,
-            extensions: PEOPLE_V3_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2 asset hub",
-            spec_name: "next-asset-hub-paseo",
-            spec_version: 3_000_000,
-            tuple: ASSET_HUB_TUPLE_EXTENSIONS,
-            extensions: ASSET_HUB_V3_EXTENSIONS,
-        },
-        KnownRuntime {
-            env: "paseo-next-v2",
-            spec_name: "next-people-paseo",
-            spec_version: 1_000_030,
-            tuple: TUPLE_EXTENSIONS,
-            extensions: &[
-                "AuthorizeValueTransfer",
-                "VerifyMultiSignature",
-                "AsPerson",
-                "AsProofOfInkParticipant",
-                "ScoreAsParticipant",
-                "GameAsInvited",
-                "PeopleLiteAuth",
-                "AsMember",
-                "AsCoinage",
-                "AsResources",
-                "HonourAuth",
-                "AuthorizeCall",
-                "RestrictOrigins",
-                "CheckNonZeroSender",
-                "CheckSpecVersion",
-                "CheckTxVersion",
-                "CheckGenesis",
-                "CheckMortality",
-                "CheckNonce",
-                "CheckWeight",
-                "ChargeAssetTxPayment",
-                "StorageWeightReclaim",
-            ],
-        },
-        KnownRuntime {
-            env: "paseo-next-v2 asset hub",
-            spec_name: "next-asset-hub-paseo",
-            spec_version: 2_000_033,
-            tuple: ASSET_HUB_TUPLE_EXTENSIONS,
-            extensions: &[
-                "AuthorizeValueTransfer",
-                "AuthorizeCall",
-                "AsPgas",
-                "AsRingAlias",
-                "AsDotnsGateway",
-                "RestrictOrigins",
-                "CheckNonZeroSender",
-                "CheckSpecVersion",
-                "CheckTxVersion",
-                "CheckGenesis",
-                "CheckMortality",
-                "CheckNonce",
-                "CheckWeight",
-                "ChargeAssetTxPayment",
-                "CheckMetadataHash",
-                "EthSetOrigin",
-                "StorageWeightReclaim",
-            ],
-        },
-    ];
-
     #[test]
-    fn covers_every_known_runtime_extension_set() {
-        for runtime in KNOWN_RUNTIMES {
-            for name in runtime.extensions {
+    fn every_runtimes_encoding_extensions_are_all_in_the_tuple() {
+        for (runtime, metadata, tuple) in every_runtime() {
+            let declared: Vec<&str> = metadata
+                .extrinsic()
+                .transaction_extensions_to_use_for_encoding()
+                .map(|extension| extension.identifier())
+                .collect();
+            assert!(!declared.is_empty(), "{runtime} declares no extensions");
+            for name in &declared {
                 assert!(
-                    runtime.tuple.contains(name),
-                    "{} ({} {}) declares extension {name}, which the tuple cannot satisfy",
-                    runtime.env,
-                    runtime.spec_name,
-                    runtime.spec_version
+                    tuple.contains(name),
+                    "{runtime} declares extension {name}, which the tuple cannot satisfy"
                 );
             }
         }
     }
 
     #[test]
-    fn vendored_metadata_extensions_are_all_in_the_tuple() {
-        let metadata = metadata_arc();
-        let declared: Vec<&str> = metadata
-            .extrinsic()
-            .transaction_extensions_to_use_for_encoding()
-            .map(|extension| extension.identifier())
-            .collect();
-
-        assert!(
-            !declared.is_empty(),
-            "vendored metadata must declare transaction extensions"
-        );
-        for name in &declared {
-            assert!(
-                TUPLE_EXTENSIONS.contains(name),
-                "vendored metadata declares extension {name}, which the tuple cannot satisfy"
+    fn a_v4_extrinsic_resolves_to_extension_version_zero() {
+        for (runtime, metadata, _) in every_runtime() {
+            assert_eq!(
+                metadata
+                    .extrinsic()
+                    .transaction_extension_version_to_use_for_decoding(),
+                0,
+                "{runtime}: subxt must read a versionless (v4) extrinsic as \
+                 extension version 0; anything else signs bytes the runtime \
+                 cannot decode"
             );
         }
-    }
-
-    #[test]
-    fn a_v4_extrinsic_resolves_to_extension_version_zero() {
-        assert_eq!(
-            metadata_arc()
-                .extrinsic()
-                .transaction_extension_version_to_use_for_decoding(),
-            0,
-            "subxt must read a versionless (v4) extrinsic as extension \
-             version 0; anything else signs bytes the runtime cannot decode"
-        );
     }
 
     #[test]
     fn version_zero_extensions_are_all_in_the_tuple() {
-        let metadata = metadata_arc();
-        let declared: Vec<&str> = metadata
-            .extrinsic()
-            .transaction_extensions_by_version(0)
-            .expect("version 0 is always declared")
-            .map(|extension| extension.identifier())
-            .collect();
-
-        assert!(
-            !declared.is_empty(),
-            "version 0 must declare transaction extensions"
-        );
-        for name in &declared {
+        for (runtime, metadata, tuple) in every_runtime() {
+            let declared: Vec<&str> = metadata
+                .extrinsic()
+                .transaction_extensions_by_version(0)
+                .expect("version 0 is always declared")
+                .map(|extension| extension.identifier())
+                .collect();
             assert!(
-                TUPLE_EXTENSIONS.contains(name),
-                "version 0 declares extension {name}, which the tuple cannot \
-                 satisfy — a v4 extrinsic would not encode it"
+                !declared.is_empty(),
+                "{runtime}: version 0 declares nothing"
             );
+            for name in &declared {
+                assert!(
+                    tuple.contains(name),
+                    "{runtime}: version 0 declares extension {name}, which the \
+                     tuple cannot satisfy — a v4 extrinsic would not encode it"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn vendored_metadata_names_the_runtime_it_came_from() {
-        assert_eq!(
-            vendored_spec_version(),
-            VENDORED_VERSION.0,
-            "the blob's own System::Version is what chain-client logs the live \
-             chain against, so refreshing the blob moves this number with it"
-        );
     }
 
     #[test]
@@ -861,72 +460,18 @@ mod tests {
         assert!(UnitTransactionExtension::VALUE.is_empty());
     }
 
-    #[test]
-    fn builds_username_owner_of_query() {
-        let query = people::storage().resources().username_owner_of();
-        assert_eq!(query.pallet_name(), "Resources");
-        assert_eq!(query.entry_name(), "UsernameOwnerOf");
-    }
-
-    #[test]
-    fn builds_attestation_allowance_query() {
-        let query = people::storage().people_lite().attestation_allowance();
-        assert_eq!(query.pallet_name(), "PeopleLite");
-        assert_eq!(query.entry_name(), "AttestationAllowance");
-    }
-
-    #[test]
-    fn builds_register_lite_person_call() {
-        let username =
-            people::runtime_types::bounded_collections::bounded_vec::BoundedVec(b"alice".to_vec());
-        let call = people::tx()
-            .resources()
-            .register_lite_person([0u8; 65], username, None);
-        assert_eq!(call.pallet_name(), "Resources");
-        assert_eq!(call.call_name(), "register_lite_person");
-    }
-
-    #[cfg(invite_tickets)]
-    #[test]
-    fn builds_set_invite_ticket_calls() {
-        let ticket = subxt::utils::AccountId32([0u8; 32]);
-        let game = people::tx().game().set_invite_ticket(ticket);
-        assert_eq!(game.pallet_name(), "Game");
-        assert_eq!(game.call_name(), "set_invite_ticket");
-
-        let poi = people::tx().proof_of_ink().set_invite_ticket(ticket);
-        assert_eq!(poi.pallet_name(), "ProofOfInk");
-        assert_eq!(poi.call_name(), "set_invite_ticket");
-    }
-
-    #[cfg(invite_tickets)]
-    #[test]
-    fn builds_available_invites_queries() {
-        let game = people::storage().game().available_invites();
-        assert_eq!(game.pallet_name(), "Game");
-        assert_eq!(game.entry_name(), "AvailableInvites");
-
-        let poi = people::storage().proof_of_ink().available_invites();
-        assert_eq!(poi.pallet_name(), "ProofOfInk");
-        assert_eq!(poi.entry_name(), "AvailableInvites");
-    }
-
-    #[cfg(dub_network = "polkadot")]
-    const VENDORED_VERSION: (u32, u32) = (2_005_003, 0);
-    #[cfg(not(dub_network = "polkadot"))]
-    const VENDORED_VERSION: (u32, u32) = (3_006_000, 7);
+    /// The People runtime the signing tests encode against.
+    const PEOPLE: chain_fixtures::People = chain_fixtures::People::NextPeoplePaseo3006000;
 
     fn people_metadata() -> subxt::ArcMetadata {
-        subxt::Metadata::decode_from(METADATA_BYTES)
-            .expect("vendored metadata decodes")
-            .arc()
+        PEOPLE.metadata()
     }
 
     fn offline_client_state() -> subxt::config::ClientState<PeopleConfig> {
         subxt::config::ClientState {
             genesis_hash: subxt::utils::H256::zero(),
-            spec_version: VENDORED_VERSION.0,
-            transaction_version: VENDORED_VERSION.1,
+            spec_version: PEOPLE.spec_version(),
+            transaction_version: 7,
             metadata: people_metadata(),
         }
     }
@@ -1079,20 +624,5 @@ mod tests {
             config.metadata_for_spec_version(3_000_001).is_none(),
             "registration must not leak to other spec versions"
         );
-    }
-
-    #[test]
-    fn builds_members_ring_root_queries() {
-        let root = people::storage().members().root();
-        assert_eq!(root.pallet_name(), "Members");
-        assert_eq!(root.entry_name(), "Root");
-
-        let old_roots = people::storage().members().old_roots();
-        assert_eq!(old_roots.pallet_name(), "Members");
-        assert_eq!(old_roots.entry_name(), "OldRoots");
-
-        let collections = people::storage().members().collections();
-        assert_eq!(collections.pallet_name(), "Members");
-        assert_eq!(collections.entry_name(), "Collections");
     }
 }

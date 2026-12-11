@@ -30,12 +30,11 @@ use subxt_rpcs::client::{MockRpcClient, RpcClient};
 use super::*;
 use crate::chain::lease;
 use crate::chain::outbox::{Guard, NewReservation};
+use crate::chain::writer::fixtures::EXCLUSIVE_LOCK;
 
-const SPEC_VERSION: u32 = 3_006_000;
-const TRANSACTION_VERSION: u32 = 22;
+/// The runtime the scripted chain runs.
+const FIXTURE: chain_fixtures::AssetHub = chain_fixtures::AssetHub::NextAssetHubPaseo3006000;
 const LEASE: &str = "pipeline-scripted-test-writer";
-/// The same advisory lock `tests/dotns_live.rs` takes: both clear dotNS rows.
-const EXCLUSIVE_LOCK: i64 = 0x0d07_1553;
 
 /// What becomes of one submitted transaction.
 #[derive(Clone, Copy)]
@@ -168,7 +167,7 @@ fn number_of(state: &State, hash: H256) -> Option<u64> {
 }
 
 /// `System.Events` for a block: an `ExtrinsicSuccess` per extrinsic, at its
-/// own index, encoded against the vendored metadata.
+/// own index, encoded against the fixture's metadata.
 fn events(metadata: &subxt::Metadata, extrinsics: usize) -> Vec<u8> {
     let event_ty = metadata.outer_enums().event_enum_ty();
     let mut bytes = Compact(u32::try_from(extrinsics).unwrap()).encode();
@@ -196,7 +195,7 @@ fn events(metadata: &subxt::Metadata, extrinsics: usize) -> Vec<u8> {
             )],
         )
         .encode_as_type_to(event_ty, metadata.types(), &mut bytes)
-        .expect("ExtrinsicSuccess encodes against the vendored metadata");
+        .expect("ExtrinsicSuccess encodes against the fixture's metadata");
         Compact(0_u32).encode_to(&mut bytes); // topics
     }
     bytes
@@ -209,22 +208,14 @@ fn account_info(nonce: u32) -> Vec<u8> {
     bytes
 }
 
+/// `Core_version`'s answer: [`FIXTURE`]'s own `System::Version`, so the
+/// versions a transaction signs with are the ones its metadata declares.
 fn runtime_version() -> Vec<u8> {
-    (
-        "next-asset-hub-paseo".to_string(),
-        "next-asset-hub-paseo".to_string(),
-        1_u32,
-        SPEC_VERSION,
-        0_u32,
-        Vec::<([u8; 8], u32)>::new(),
-        TRANSACTION_VERSION,
-        1_u8,
-    )
-        .encode()
+    chain_fixtures::mock::core_version(&chain_fixtures::RuntimeVersion::of(&FIXTURE.metadata()))
 }
 
 async fn scripted_chain(state: Arc<Mutex<State>>) -> AssetHub {
-    let metadata = chain_types::asset_hub::metadata_arc();
+    let metadata = FIXTURE.metadata();
     let account_prefix = [
         sp_crypto_hashing::twox_128(b"System"),
         sp_crypto_hashing::twox_128(b"Account"),
@@ -409,7 +400,7 @@ async fn scripted_chain(state: Arc<Mutex<State>>) -> AssetHub {
     let rpc = RpcClient::new(mock);
     let backend = subxt::backend::LegacyBackend::builder().build(rpc.clone());
     let config = chain_types::AssetHubConfig::default();
-    subxt::Config::set_metadata_for_spec_version(&config, SPEC_VERSION, metadata);
+    subxt::Config::set_metadata_for_spec_version(&config, FIXTURE.spec_version(), metadata);
     let client = subxt::OnlineClient::from_backend_with_config(config, Arc::new(backend))
         .await
         .expect("a client over the scripted chain");
@@ -541,7 +532,8 @@ impl Fixture {
     }
 
     fn drain(window: usize) -> Drain<Dotns> {
-        let link = super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32]);
+        let link =
+            super::super::link::DotnsLink::new("wss://example.invalid".into(), [0; 32], false);
         let mut drain: Drain<Dotns> = Drain::new(3, link);
         drain.pipe = Pipeline::new(window, Duration::from_millis(1), None);
         drain

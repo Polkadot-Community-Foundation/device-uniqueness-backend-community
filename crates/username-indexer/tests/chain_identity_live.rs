@@ -1,8 +1,6 @@
 // Copyright (C) 2026 Parity Technologies (UK) Ltd.
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::Arc;
-
 use sqlx::{PgPool, Row as _};
 use username_indexer::bootstrap;
 use username_indexer::chain::AssetHubChain;
@@ -14,37 +12,34 @@ const FOREIGN_GENESIS: [u8; 32] = [0xffu8; 32];
 const TEST_ACCOUNT: [u8; 32] = [0xa7u8; 32];
 
 async fn dead_chain_client() -> AssetHubChain {
-    use subxt_rpcs::client::mock_rpc_client::Json;
-    use subxt_rpcs::client::{MockRpcClient, RpcClient};
-
-    let mock = MockRpcClient::builder()
-        .method_handler("chain_getBlockHash", |_params| async {
-            Json(serde_json::json!(format!("0x{}", "00".repeat(32))))
-        })
-        .build();
-    let rpc = RpcClient::new(mock);
-    let backend = subxt::backend::LegacyBackend::builder().build(rpc.clone());
-    let client =
-        subxt::OnlineClient::<chain_types::AssetHubConfig>::from_backend(Arc::new(backend))
-            .await
-            .expect("offline client from mock backend");
-    AssetHubChain::from_parts(client, rpc)
+    let (client, rpc) = chain_fixtures::mock::unreachable::<chain_types::AssetHubConfig>(
+        chain_fixtures::AssetHub::NextAssetHubPaseo3006000.bytes(),
+    )
+    .await;
+    AssetHubChain::from_parts(client, rpc, 42)
 }
 
-async fn set_checkpoint(pool: &PgPool, number: i64, genesis: Option<[u8; 32]>) {
+async fn set_checkpoint(
+    pool: &PgPool,
+    number: i64,
+    genesis: Option<[u8; 32]>,
+    ss58_prefix: Option<i32>,
+) {
     sqlx::query(
         "INSERT INTO sync_state (
             id, last_finalized_number, last_finalized_hash, genesis_hash,
-            last_synced_at, records_indexed, decode_failures, updated_at
-         ) VALUES (1, $1, $2, $3, now(), 0, 0, now())
+            ss58_prefix, last_synced_at, records_indexed, decode_failures, updated_at
+         ) VALUES (1, $1, $2, $3, $4, now(), 0, 0, now())
          ON CONFLICT (id) DO UPDATE SET
             last_finalized_number = EXCLUDED.last_finalized_number,
             genesis_hash = EXCLUDED.genesis_hash,
+            ss58_prefix = EXCLUDED.ss58_prefix,
             updated_at = now()",
     )
     .bind(number)
     .bind(vec![0u8; 32])
     .bind(genesis.map(|hash| hash.to_vec()))
+    .bind(ss58_prefix)
     .execute(pool)
     .await
     .expect("seed sync_state");
@@ -74,6 +69,14 @@ async fn stored_genesis(pool: &PgPool) -> Option<Vec<u8>> {
         .and_then(|row| row.try_get("genesis_hash").expect("genesis_hash column"))
 }
 
+async fn stored_prefix(pool: &PgPool) -> Option<i32> {
+    sqlx::query("SELECT ss58_prefix FROM sync_state WHERE id = 1")
+        .fetch_optional(pool)
+        .await
+        .expect("read sync_state")
+        .and_then(|row| row.try_get("ss58_prefix").expect("ss58_prefix column"))
+}
+
 async fn projection_rows(pool: &PgPool) -> i64 {
     sqlx::query("SELECT count(*) FROM assigned_usernames")
         .fetch_one(pool)
@@ -98,13 +101,14 @@ async fn chain_identity_guard_discards_only_a_foreign_projection() {
         .expect("run migrations");
     let chain = dead_chain_client().await;
 
-    let original =
-        sqlx::query("SELECT last_finalized_number, genesis_hash FROM sync_state WHERE id = 1")
-            .fetch_optional(&pool)
-            .await
-            .expect("read original");
+    let original = sqlx::query(
+        "SELECT last_finalized_number, genesis_hash, ss58_prefix FROM sync_state WHERE id = 1",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read original");
 
-    set_checkpoint(&pool, 42, None).await;
+    set_checkpoint(&pool, 42, None, None).await;
     seed_projection_row(&pool).await;
     assert!(
         bootstrap::ensure_seeded(&pool, &chain, 64)
@@ -118,6 +122,11 @@ async fn chain_identity_guard_discards_only_a_foreign_projection() {
         Some(MOCK_GENESIS.as_slice()),
         "adoption stamps the live chain's genesis"
     );
+    assert_eq!(
+        stored_prefix(&pool).await,
+        Some(42),
+        "adoption stamps the configured SS58 prefix"
+    );
     assert!(projection_rows(&pool).await > 0, "adoption keeps the rows");
 
     assert!(bootstrap::ensure_seeded(&pool, &chain, 64)
@@ -130,7 +139,23 @@ async fn chain_identity_guard_discards_only_a_foreign_projection() {
     );
     assert!(projection_rows(&pool).await > 0);
 
-    set_checkpoint(&pool, 42, Some(FOREIGN_GENESIS)).await;
+    set_checkpoint(&pool, 42, Some(MOCK_GENESIS), Some(0)).await;
+    seed_projection_row(&pool).await;
+    assert!(
+        bootstrap::ensure_seeded(&pool, &chain, 64).await.is_err(),
+        "a prefix change on the same chain must attempt a rebuild"
+    );
+    assert!(
+        stored_genesis(&pool).await.is_none(),
+        "the checkpoint rendered with the old prefix is gone"
+    );
+    assert_eq!(
+        projection_rows(&pool).await,
+        0,
+        "rows rendered with the old prefix are discarded"
+    );
+
+    set_checkpoint(&pool, 42, Some(FOREIGN_GENESIS), Some(42)).await;
     seed_projection_row(&pool).await;
     assert!(
         bootstrap::ensure_seeded(&pool, &chain, 64).await.is_err(),
@@ -163,6 +188,7 @@ async fn chain_identity_guard_discards_only_a_foreign_projection() {
                 &pool,
                 row.try_get("last_finalized_number").expect("number"),
                 restored,
+                row.try_get("ss58_prefix").expect("ss58_prefix"),
             )
             .await;
         }

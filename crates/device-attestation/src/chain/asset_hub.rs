@@ -21,7 +21,7 @@ use crate::chain::dotns::AssetHubAt;
 use crate::chain::dotns::Contracts;
 use crate::chain::people::ReservationState;
 use crate::chain::people::DISCRIMINATORS;
-use crate::{check_pallet_call_args, Pallet};
+use chain_types::contract::Contract;
 
 const PALLET: &str = "DotnsGateway";
 
@@ -205,21 +205,14 @@ pub struct AssetHub {
 }
 
 impl AssetHub {
-    pub async fn connect(url: &str) -> anyhow::Result<Self> {
+    /// Connects, and refuses a runtime that lacks anything in `contracts`
+    /// (see [`crate::chain::contract`]), naming every item that failed.
+    pub async fn connect(url: &str, contracts: &[Contract]) -> anyhow::Result<Self> {
         let this = Self::from_connection(chain_client::connect_asset_hub_with_rpc(url).await?);
-        this.check_reserve_name_shape()
-            .await
+        let at = this.client.at_current_block().await?;
+        chain_types::contract::check_all(at.metadata_ref(), contracts)
             .with_context(|| format!("Asset Hub at {url}"))?;
         Ok(this)
-    }
-
-    /// Connects for reads only, without the `reserve_name` shape check
-    /// [`Self::connect`] makes. For `device-attestation-api`, which reads
-    /// `LiteLabelOwner` for availability and never submits.
-    pub async fn connect_for_reads(url: &str) -> anyhow::Result<Self> {
-        Ok(Self::from_connection(
-            chain_client::connect_asset_hub_with_rpc(url).await?,
-        ))
     }
 
     fn from_connection(connection: Connection<AssetHubConfig>) -> Self {
@@ -252,16 +245,6 @@ impl AssetHub {
         Ok(())
     }
 
-    async fn check_reserve_name_shape(&self) -> anyhow::Result<()> {
-        check_pallet_call_args(
-            &chain_types::asset_hub::metadata_arc(),
-            &self.client.at_current_block().await?.metadata(),
-            Pallet::DotnsGateway,
-            PALLET,
-            "reserve_name",
-        )
-    }
-
     pub async fn lite_label_owner(&self, lite_label: &str) -> anyhow::Result<Option<[u8; 32]>> {
         let at = self.client.at_current_block().await?;
         let address = subxt::dynamic::storage::<_, AccountId32>(PALLET, "LiteLabelOwner");
@@ -273,6 +256,35 @@ impl AssetHub {
             Some(value) => Ok(Some(value.decode()?.0)),
             None => Ok(None),
         }
+    }
+
+    /// The device name `DotnsGateway::AccountNames` records for `account`, if
+    /// any: the lite label the gateway reserved for it.
+    ///
+    /// Intake reads it so a claim for an account that already has a device
+    /// name on Asset Hub is answered with that name, not given a second one.
+    /// The pallet only rejects a second label itself from the runtime that
+    /// added `AccountAlreadyHasDeviceName`. The map is written by
+    /// `reserve_name`, so it holds every device name the gateway issued.
+    pub async fn device_name_of(&self, account: [u8; 32]) -> anyhow::Result<Option<String>> {
+        let at = self.client.at_current_block().await?;
+        let address = subxt::dynamic::storage::<_, AccountNameRecord>(PALLET, "AccountNames");
+        let record = at
+            .storage()
+            .try_fetch(address, (AccountId32(account),))
+            .await?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let record = record
+            .decode()
+            .context("decoding DotnsGateway::AccountNames")?;
+        record
+            .lite
+            .map(|entry| {
+                String::from_utf8(entry.label).context("DotnsGateway::AccountNames lite label")
+            })
+            .transpose()
     }
 
     /// The discriminators `00..=99` whose `base.NN` lite label is in
@@ -365,33 +377,11 @@ impl AssetHub {
     }
 
     pub async fn attestation_allowance(&self, account: [u8; 32]) -> anyhow::Result<u32> {
-        let at = self.client.at_current_block().await?;
-        let address = subxt::dynamic::storage::<_, u32>(PALLET, "AttestationAllowance");
-        let allowance = at
-            .storage()
-            .try_fetch(address, (AccountId32(account),))
-            .await?;
-        match allowance {
-            Some(value) => Ok(value.decode()?),
-            None => Ok(0),
-        }
+        super::allowance::attestation_allowance(&self.client, PALLET, account).await
     }
 
     pub async fn free_balance(&self, account: [u8; 32]) -> anyhow::Result<u128> {
-        let at = self.client.at_current_block().await?;
-        let address = subxt::dynamic::storage::<_, Value>("System", "Account");
-        let info = at
-            .storage()
-            .try_fetch(address, (AccountId32(account),))
-            .await?;
-        let Some(info) = info else { return Ok(0) };
-        let value = info.decode()?;
-        let free = value
-            .at("data")
-            .and_then(|data| data.at("free"))
-            .and_then(|free| free.as_u128())
-            .context("System::Account has no data.free field")?;
-        Ok(free)
+        chain_client::free_balance(&self.client, account).await
     }
 
     /// The gateway limits in force at the current block. Read per pass rather
@@ -516,19 +506,7 @@ impl AssetHub {
 
     /// The best head, as `(number, hash)`.
     pub async fn best_head(&self) -> anyhow::Result<(u64, H256)> {
-        use subxt::config::Header as _;
-        let header = self
-            .rpc
-            .chain_get_header(None)
-            .await?
-            .context("the node has no best block")?;
-        let number = header.number();
-        let hash = self
-            .rpc
-            .chain_get_block_hash(Some(number.into()))
-            .await?
-            .with_context(|| format!("no canonical block at best number {number}"))?;
-        Ok((number, hash))
+        chain_client::best_head(&self.rpc).await
     }
 
     /// The finalized block's number and `account`'s nonce at that same block:
@@ -652,6 +630,21 @@ fn discriminators_of(present: BTreeSet<usize>) -> BTreeSet<u8> {
         .collect()
 }
 
+/// `DotnsGateway::AccountNames`'s value, naming only the field intake reads.
+#[derive(Debug, DecodeAsType)]
+#[decode_as_type(crate_path = "subxt::ext::scale_decode")]
+struct AccountNameRecord {
+    /// The account's device name, `<base>.<digits>`.
+    lite: Option<LiteEntry>,
+}
+
+/// One label in [`AccountNameRecord`], naming only its bytes.
+#[derive(Debug, DecodeAsType)]
+#[decode_as_type(crate_path = "subxt::ext::scale_decode")]
+struct LiteEntry {
+    label: Vec<u8>,
+}
+
 fn label_key(lite_label: &str) -> Value {
     Value::from_bytes(lite_label.as_bytes())
 }
@@ -659,6 +652,40 @@ fn label_key(lite_label: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chain_fixtures::AssetHub;
+
+    /// The record `reserve_name` writes for an account with one device name.
+    fn account_names_value(label: &str) -> Value {
+        let lite = Value::named_composite([
+            ("label", Value::from_bytes(label.as_bytes())),
+            ("chat", Value::unnamed_variant("None", [])),
+        ]);
+        Value::named_composite([
+            ("lite", Value::unnamed_variant("Some", [lite])),
+            ("full", Value::unnamed_variant("None", [])),
+        ])
+    }
+
+    #[test]
+    fn the_device_name_reads_out_of_account_names_on_every_asset_hub_runtime() {
+        use subxt::ext::scale_encode::EncodeAsType as _;
+
+        for fixture in AssetHub::ALL {
+            let metadata = fixture.metadata();
+            let ty = chain_types::contract::storage_value_type(&metadata, PALLET, "AccountNames")
+                .unwrap_or_else(|| panic!("{fixture:?}: no {PALLET}::AccountNames"));
+            let bytes = account_names_value("alicex.07")
+                .encode_as_type(ty, metadata.types())
+                .unwrap_or_else(|error| panic!("{fixture:?}: {error}"));
+            let record = AccountNameRecord::decode_as_type(&mut &bytes[..], ty, metadata.types())
+                .unwrap_or_else(|error| panic!("{fixture:?}: {error}"));
+            assert_eq!(
+                record.lite.map(|entry| entry.label),
+                Some(b"alicex.07".to_vec()),
+                "{fixture:?}"
+            );
+        }
+    }
 
     /// `System::BlockWeights.per_class.normal.max_extrinsic` on next-asset-hub-paseo
     /// 3004000 and 3006000.
@@ -678,12 +705,12 @@ mod tests {
 
     #[test]
     fn three_reservations_fit_before_the_gateway_limits_moved_and_one_after() {
-        // `MaxContractCallWeight` before individuality-community#253.
+        // `MaxContractCallWeight`, on a runtime with the limits as constants.
         assert_eq!(
             reserve_name_batch_cap(MAX_EXTRINSIC, (100_000_000_000, 2 * 1024 * 1024)),
             3
         );
-        // `MaxLimits.contract_call_weight` from #253 on.
+        // `MaxLimits.contract_call_weight`, on a runtime with the limits in storage.
         assert_eq!(
             reserve_name_batch_cap(MAX_EXTRINSIC, (128_000_000_000, 4 * 1024 * 1024)),
             1
@@ -720,86 +747,60 @@ mod tests {
     }
 
     #[test]
-    fn the_vendored_runtime_keeps_the_limits_in_constants() {
-        let metadata = chain_types::asset_hub::metadata_arc();
-        assert_eq!(
-            LimitsSource::of(&metadata).unwrap(),
-            LimitsSource::Constants
-        );
-
-        let pallet = metadata.pallet_by_name(PALLET).unwrap();
-        let constant = pallet.constant_by_name(MAX_CONTRACT_CALL_WEIGHT).unwrap();
-        let weight =
-            RawWeight::decode_as_type(&mut constant.value(), constant.ty(), metadata.types())
-                .expect("MaxContractCallWeight decodes as a Weight");
-        assert_eq!(Weight::from(weight), (100_000_000_000, 2 * 1024 * 1024));
-    }
-
-    /// `GatewayLimits` as individuality-community#253 declares it, with
-    /// `Weight`'s compact fields, built by hand because no fixture runs that
-    /// runtime yet.
-    mod limits_253 {
-        use scale_info::build::Fields;
-        use scale_info::{meta_type, Path, PortableRegistry, Registry, Type, TypeInfo};
-        use subxt::ext::codec::Compact;
-
-        pub struct Weight;
-        impl TypeInfo for Weight {
-            type Identity = Self;
-            fn type_info() -> Type {
-                Type::builder()
-                    .path(Path::new("Weight", "sp_weights::weight_v2"))
-                    .composite(
-                        Fields::named()
-                            .field(|f| f.ty::<Compact<u64>>().name("ref_time"))
-                            .field(|f| f.ty::<Compact<u64>>().name("proof_size")),
-                    )
-            }
-        }
-
-        pub struct GatewayLimits;
-        impl TypeInfo for GatewayLimits {
-            type Identity = Self;
-            fn type_info() -> Type {
-                Type::builder()
-                    .path(Path::new(
-                        "GatewayLimits",
-                        "indiv_pallet_dotns_gateway::types",
-                    ))
-                    .composite(
-                        Fields::named()
-                            .field(|f| f.ty::<Weight>().name("contract_call_weight"))
-                            .field(|f| f.ty::<u64>().name("signature_validity_seconds"))
-                            .field(|f| f.ty::<u64>().name("future_skew_seconds")),
-                    )
-            }
-        }
-
-        pub fn registry() -> (u32, PortableRegistry) {
-            let mut registry = Registry::new();
-            let id = registry.register_type(&meta_type::<GatewayLimits>()).id;
-            (id, registry.into())
+    fn the_limits_source_follows_each_runtime() {
+        for fixture in AssetHub::ALL {
+            let expected = if matches!(
+                fixture,
+                AssetHub::NextAssetHubPaseo3007000 | AssetHub::LimitsInStorage
+            ) {
+                LimitsSource::Storage
+            } else {
+                LimitsSource::Constants
+            };
+            assert_eq!(
+                LimitsSource::of(&fixture.metadata()).unwrap(),
+                expected,
+                "{fixture:?}"
+            );
         }
     }
 
     #[test]
-    fn the_limits_storage_value_decodes_by_field_name() {
-        use subxt::ext::codec::{Compact, Encode as _};
+    fn the_contract_call_weight_constant_decodes_as_a_weight() {
+        for fixture in [
+            AssetHub::NextAssetHubPaseo3006000,
+            AssetHub::Statemint2007000,
+            AssetHub::Statemint2005003,
+        ] {
+            let metadata = fixture.metadata();
+            let constant = metadata
+                .pallet_by_name(PALLET)
+                .and_then(|pallet| pallet.constant_by_name(MAX_CONTRACT_CALL_WEIGHT))
+                .unwrap();
+            let weight =
+                RawWeight::decode_as_type(&mut constant.value(), constant.ty(), metadata.types())
+                    .unwrap_or_else(|error| panic!("{fixture:?}: {error}"));
+            assert_eq!(
+                Weight::from(weight),
+                (100_000_000_000, 2 * 1024 * 1024),
+                "{fixture:?}"
+            );
+        }
+    }
 
-        let (id, types) = limits_253::registry();
-        // `DotnsMaxLimits` in next-asset-hub-paseo after #253.
-        let bytes = (
-            Compact(128_000_000_000u64),
-            Compact(4_194_304u64),
-            86_400u64,
-            300u64,
-        )
-            .encode();
+    #[test]
+    fn the_max_limits_constant_decodes_by_field_name() {
+        let metadata = AssetHub::LimitsInStorage.metadata();
+        let constant = metadata
+            .pallet_by_name(PALLET)
+            .and_then(|pallet| pallet.constant_by_name(MAX_LIMITS))
+            .unwrap();
         let limits =
-            RawLimits::decode_as_type(&mut &bytes[..], id, &types).expect("GatewayLimits decodes");
+            RawLimits::decode_as_type(&mut constant.value(), constant.ty(), metadata.types())
+                .expect("MaxLimits decodes by field name");
         assert_eq!(
             Weight::from(limits.contract_call_weight),
-            (128_000_000_000, 4_194_304)
+            (128_000_000_000, 4 * 1024 * 1024)
         );
         assert_eq!(limits.signature_validity_seconds, 86_400);
         assert_eq!(limits.future_skew_seconds, 300);

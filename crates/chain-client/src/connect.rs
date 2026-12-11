@@ -72,12 +72,7 @@ pub struct Connection<T: subxt::Config> {
 
 /// Connect to a People Chain RPC and load its metadata.
 pub async fn connect(url: &str) -> Result<OnlineClient<PeopleConfig>, ConnectError> {
-    let (client, _, driver) = connect_as::<PeopleConfig>(
-        url,
-        "People Chain",
-        Some(chain_types::vendored_spec_version()),
-    )
-    .await?;
+    let (client, _, driver) = connect_as::<PeopleConfig>(url, "People Chain").await?;
     driver.detach();
     Ok(client)
 }
@@ -86,18 +81,13 @@ pub async fn connect(url: &str) -> Result<OnlineClient<PeopleConfig>, ConnectErr
 /// on and the [`BackendDriver`] that owns the connection.
 pub async fn connect_with_rpc(url: &str) -> Result<Connection<PeopleConfig>, ConnectError> {
     Ok(connection(
-        connect_as::<PeopleConfig>(
-            url,
-            "People Chain",
-            Some(chain_types::vendored_spec_version()),
-        )
-        .await?,
+        connect_as::<PeopleConfig>(url, "People Chain").await?,
     ))
 }
 
 /// Connect to an Asset Hub RPC and load its metadata.
 pub async fn connect_asset_hub(url: &str) -> Result<OnlineClient<AssetHubConfig>, ConnectError> {
-    let (client, _, driver) = connect_as::<AssetHubConfig>(url, "Asset Hub", None).await?;
+    let (client, _, driver) = connect_as::<AssetHubConfig>(url, "Asset Hub").await?;
     driver.detach();
     Ok(client)
 }
@@ -108,7 +98,7 @@ pub async fn connect_asset_hub_with_rpc(
     url: &str,
 ) -> Result<Connection<AssetHubConfig>, ConnectError> {
     Ok(connection(
-        connect_as::<AssetHubConfig>(url, "Asset Hub", None).await?,
+        connect_as::<AssetHubConfig>(url, "Asset Hub").await?,
     ))
 }
 
@@ -125,7 +115,6 @@ fn connection<T: subxt::Config>(
 async fn connect_as<T: subxt::Config + Default>(
     url: &str,
     chain: &'static str,
-    vendored_spec_version: Option<u32>,
 ) -> Result<(OnlineClient<T>, RpcClient, DriverTask), ConnectError> {
     let client_error = |source| ConnectError::Client {
         chain,
@@ -150,17 +139,15 @@ async fn connect_as<T: subxt::Config + Default>(
     let client = OnlineClient::<T>::from_backend(Arc::new(backend))
         .await
         .map_err(client_error)?;
-    report_runtime_version(&client, chain, url, vendored_spec_version).await;
+    report_runtime_version(&client, chain, url).await;
     Ok((client, rpc, task))
 }
 
-/// Log what the live runtime is at connect. Warn when it has
-/// moved past the metadata the codegen was built from.
+/// Log what the live runtime is at connect.
 async fn report_runtime_version<T: subxt::Config>(
     client: &OnlineClient<T>,
     chain: &'static str,
     url: &str,
-    vendored_spec_version: Option<u32>,
 ) {
     let at_block = match client.at_current_block().await {
         Ok(at_block) => at_block,
@@ -176,29 +163,52 @@ async fn report_runtime_version<T: subxt::Config>(
     };
     let spec_version = at_block.spec_version();
     let transaction_version = at_block.transaction_version();
+    let opt_spec_name = live_spec_name(at_block.metadata_ref());
+    let spec_name = opt_spec_name.as_deref().unwrap_or("unknown");
 
-    match vendored_spec_version {
-        Some(vendored) if vendored != spec_version => tracing::warn!(
-            chain,
-            url,
-            spec_version,
-            transaction_version,
-            vendored_spec_version = vendored,
-            network = chain_types::NETWORK,
-            vendored_metadata = chain_types::METADATA_FILE,
-            "live runtime and the vendored metadata disagree; refresh \
-             vendored_metadata, or check this build's DUB_NETWORK names the \
-             network this node belongs to — until then any signed call \
-             whose types changed is rejected as not compatible with the live \
-             chain"
-        ),
-        _ => tracing::info!(
-            chain,
-            url,
-            spec_version,
-            transaction_version,
-            "connected to the chain"
-        ),
+    tracing::info!(
+        chain,
+        url,
+        spec_name,
+        spec_version,
+        transaction_version,
+        "connected to the chain"
+    );
+}
+
+/// The `spec_name` of the runtime `client` sees now, or `None` when the block
+/// cannot be read or the runtime does not expose it.
+pub async fn spec_name<T: subxt::Config>(client: &OnlineClient<T>) -> Option<String> {
+    let at_block = client.at_current_block().await.ok()?;
+    live_spec_name(at_block.metadata_ref())
+}
+
+/// The runtime's `spec_name`, from the `System::Version` constant of the live
+/// metadata. `None` when the runtime does not expose it in that shape: it only
+/// labels the connect log and the version endpoint, so a miss is not an error.
+fn live_spec_name(metadata: &subxt::Metadata) -> Option<String> {
+    use subxt::dynamic::At as _;
+    use subxt::ext::scale_decode::DecodeAsType as _;
+
+    let version = metadata
+        .pallet_by_name("System")?
+        .constant_by_name("Version")?;
+    let value =
+        subxt::dynamic::Value::decode_as_type(&mut version.value(), version.ty(), metadata.types())
+            .ok()?;
+    // `spec_name` is a newtype around a string (`RuntimeString`, `Cow<str>`),
+    // which decodes as a one-field composite: unwrap until the string.
+    let mut name = value.at("spec_name")?;
+    loop {
+        if let Some(name) = name.as_str() {
+            return Some(name.to_owned());
+        }
+        match &name.value {
+            subxt::ext::scale_value::ValueDef::Composite(inner) if inner.len() == 1 => {
+                name = inner.values().next()?;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -229,6 +239,24 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_spec_name_is_read_from_the_metadata() {
+        for fixture in chain_fixtures::People::ALL {
+            assert_eq!(
+                live_spec_name(&fixture.metadata()).as_deref(),
+                Some(fixture.spec_name()),
+                "{fixture:?}"
+            );
+        }
+        for fixture in chain_fixtures::AssetHub::ALL {
+            assert_eq!(
+                live_spec_name(&fixture.metadata()).as_deref(),
+                Some(fixture.spec_name()),
+                "{fixture:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn reconnecting_rpc_client_recovers_after_server_restart() -> anyhow::Result<()> {
         let (server, url) = TestRpcServer::start(None).await?;
@@ -253,6 +281,27 @@ mod tests {
         assert_eq!(second, "pong");
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_reports_its_runtime_spec_name() {
+        for fixture in chain_fixtures::People::ALL {
+            let (client, _) =
+                chain_fixtures::mock::client::<PeopleConfig>(fixture.bytes(), |builder| builder)
+                    .await;
+            assert_eq!(
+                spec_name(&client).await.as_deref(),
+                Some(fixture.spec_name()),
+                "{fixture:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_chain_has_no_spec_name() {
+        let fixture = chain_fixtures::People::NextPeoplePaseo3006000;
+        let (client, _) = chain_fixtures::mock::unreachable::<PeopleConfig>(fixture.bytes()).await;
+        assert_eq!(spec_name(&client).await, None);
     }
 
     #[tokio::test]
@@ -282,7 +331,7 @@ mod tests {
         for attempt in 0..3 {
             let outcome = tokio::time::timeout(
                 Duration::from_secs(5),
-                connect_as::<PeopleConfig>(&url, "test chain", None),
+                connect_as::<PeopleConfig>(&url, "test chain"),
             )
             .await
             .with_context(|| {

@@ -8,6 +8,259 @@ Pre-1.0, a breaking change bumps the **minor**. Pin an exact `vX.Y.Z`.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-11
+
+Runtimes this release was tested against:
+
+| chain     | runtime                | spec_version     |
+| --------- | ---------------------- | ---------------- |
+| People    | `next-people-paseo`    | 3006000, 3007000 |
+| People    | `people-polkadot`      | 2007001          |
+| Asset Hub | `next-asset-hub-paseo` | 3006000, 3007000 |
+| Asset Hub | `statemint`            | 2007000          |
+
+**Upgrading.** There is one image and one binary for every network: remove
+`DUB_NETWORK` from `.env`, build scripts and Helm values (`global.network`),
+and pull `<tag>`. Set `PEOPLE_RPC_URL` for `invite-tickets-api`. An edge that
+relied on the retired `identity.dotspark.app` default must set
+`GATEWAY_ADDRESS`. Upgrading from 0.10.x, also follow 0.11.0's note.
+
+### Added
+
+- **Every role checks the chain runtimes it uses when it connects.** Each lists
+  the calls (by argument name, in encode order), storage entries (by key
+  count), constants, events and runtime APIs it relies on, and refuses a runtime
+  that lacks any, naming every item that failed. Signing roles also check that
+  the runtime's transaction extensions are all ones this build can encode.
+  - Where runtimes differ, the known shapes are accepted: People's device-name
+    items or `Resources::Consumers`; the gateway limits in storage or as
+    constants.
+  - The check grows with what is enabled: `QUEUE_ENABLED`,
+    `DOTNS_SETTLE_ENABLED`, `POOL_DIMS`.
+  - The writer's dotNS lane parks on a failed check instead of stopping, and
+    `turn-api`'s proof roots stop until it passes.
+  - This replaces the `attest` and `reserve_name` shape checks against the
+    vendored metadata. `reserve_name`'s argument **types** are no longer compared
+    with the vendored ones: the call is encoded by name against the live types.
+  - `registration-queue` no longer checks `attest`, which it never submits;
+    `username-indexer`, `turn-api` and `invite-tickets-pool` are checked for the
+    first time.
+  - `device-attestation-api` requires `DotnsGateway::AccountNames` on Asset
+    Hub, keyed by account and with the `lite.label` bytes it reads, so a
+    runtime that reshapes it is refused at boot rather than failing each claim.
+
+### Changed
+
+- **One build for every network; `DUB_NETWORK` is gone.** Nothing is
+  generated from a runtime's metadata any more and no metadata ships in the
+  binary: every service reads and encodes the chains by name against the
+  runtime it connects to, and each role's chain contract refuses at connect a
+  runtime that lacks something it uses. The endpoints a deployment sets pick
+  the network. **Breaking for anyone who builds or deploys:**
+  - The `DUB_NETWORK` build argument is no longer read: not by the Dockerfile,
+    `docker-bake.hcl`, compose or cargo. Remove it from `.env` and build
+    scripts.
+  - Every build has all eight roles, and `dub --help` no longer names a
+    network. On polkadot-test, whose People runtime has no `ProofOfInk`, keep
+    `COMPOSE_PROFILES` empty as before: both invite-tickets roles now refuse to
+    start there through their chain contracts, where before the roles did not
+    exist.
+  - `invite-tickets-api` requires `PEOPLE_RPC_URL`. It reads the People
+    runtime once at boot and refuses one that answers without `ProofOfInk`,
+    whose tickets could not be redeemed; when the RPC cannot be reached it
+    starts with a warning, so an RPC outage does not stop claims. It still
+    never reads the chain while serving.
+    `all-in-one` runs the same check when it mounts invite-tickets.
+  - `GET /api/v1/version` reports as `network` the `spec_name` of the People
+    runtime the process is connected to (`next-people-paseo`,
+    `people-polkadot`), read once at boot, instead of `testnet` or `polkadot`.
+    The roles that report it are `device-attestation-api`,
+    `invite-tickets-api` and `all-in-one`; every other role reports `null`, as
+    these do when the chain could not be read at boot.
+  - Release images: one image per release, tagged `<tag>`. For this release
+    the same image is also tagged `<tag>-testnet` and `<tag>-polkadot`, so a
+    deployment pinned to the old names keeps pulling; those names will be
+    dropped, so move to `<tag>`. Commit images keep their shape. The
+    registry build cache is one ref per architecture,
+    `buildcache-main-<arch>`.
+  - Release assets: the binaries are `dub-<version>-<target>.tar.gz`, one per
+    platform. The compose bundles are presets for the two reference
+    deployments, `dub-compose-<version>-paseo-next-v2.tar.gz` and
+    `dub-compose-<version>-polkadot-test.tar.gz`, and both pin `<tag>`.
+  - Helm: `global.network` is gone, and the chart no longer refuses the
+    invite-tickets workloads on polkadot-test; disable them there yourself.
+    Left enabled, both refuse to start there.
+  - The boot warning `live runtime and the vendored metadata disagree` is
+    gone, with the metadata it compared against. Every connection still logs
+    the runtime's `spec_name`, `spec_version` and `transaction_version`.
+
+- **`device-attestation` reads People by name against the live runtime**, as
+  it already did Asset Hub: account balances, attestation allowances, name
+  owners, reservation queues and their capacity. It no longer uses the People
+  types generated from the vendored metadata, so these reads keep working
+  through a People upgrade that leaves their items alone. The boot-time
+  contract still refuses a People runtime that declares one of these items
+  with types the code would fail to encode or decode.
+
+- **`turn-api` reads a collection's ring size by field name** from
+  `Members::Collections` instead of through the generated People types, so its
+  proof roots no longer depend on the rest of that record (the owner, the ring
+  mode, the inclusion delay) matching the vendored metadata. Its boot-time
+  contract still refuses a People runtime whose `Members::Collections` has no
+  `ring_size` field with the three ring sizes the code decodes.
+
+- **`invite-tickets-pool` reads and submits by name against the live
+  runtime.** The inviter's quota and balance are dynamic reads, and the ticket
+  batch (`Utility.force_batch` of `ProofOfInk.set_invite_ticket`, wrapped in
+  `Proxy.proxy` with `force_proxy_type` `Any` when signing as a proxy) is
+  encoded against the live types. A People upgrade that changes another
+  pallet's calls no longer breaks every refill. Its boot-time contract still
+  refuses a People runtime whose quota, balance or ticket batch the pool would
+  fail to read or encode.
+
+- **`all-in-one` mounts invite-tickets only when `INVITE_TICKETS_DATABASE_URL`
+  is set**, on any build. Unset, it opens no ticket database, leaves
+  `invite-tickets-api` out of `/readyz`, and answers the claim path with the
+  JSON 404. Before, a `testnet` build required it and a `polkadot` build never
+  mounted the surface. A small-topology deployment that serves claims keeps
+  working unchanged. The Helm chart lists the variable among `all-in-one`'s
+  optional secrets, so a `polkadot` values file no longer overrides
+  `secretKeys` to drop it.
+
+- **The edge answers `localhost` unless `GATEWAY_ADDRESS` is set.** Its
+  default site was `identity.dotspark.app`, which is retired; an edge that
+  relied on that default must now set `GATEWAY_ADDRESS` to its domain. The API
+  reference and README point at the reference deployment,
+  `https://identity.parity-prod.parity.io`.
+
+## [0.11.0] - 2026-12-10
+
+Runtime versions this release targets:
+
+| build      | People runtime      | spec_version |
+| ---------- | ------------------- | ------------ |
+| `testnet`  | `next-people-paseo` | 3007000      |
+| `polkadot` | `people-polkadot`   | 2005003      |
+
+**Upgrading.** Set `PEOPLE_SS58_PREFIX` for `username-indexer` (and
+`all-in-one`) before upgrading: `42` on paseo-next-v2 and previewnet, `0` on
+polkadot-test. Without it the indexer refuses to boot.
+
+### Added
+
+- **`ANDROID_SIGNING_DIGEST_PLAYSTORE` and `ANDROID_SIGNING_DIGEST_WEBSITE`
+  take a comma-separated list of SHA-256 fingerprints.** After a Play App
+  Signing key upgrade, Android 16 and lower report the previous certificate
+  and Android 17+ the new one; list both so neither is rejected with
+  `APK_FINGERPRINT_MISMATCH`. Every listed Play digest counts toward
+  `appFromOfficialStore`. The list applies to Play Integrity, key attestation
+  and Widevine evidence alike. Key attestation and Widevine accept a
+  certificate that attests several digests, such as a rotation lineage, when
+  any of them is listed. A single value works as before; a blank or
+  malformed entry (`a,,b`, a trailing comma) fails at boot.
+
+### Changed
+
+- **Vendored `testnet` metadata refreshed to v0.3.7.** `testnet` now builds
+  against `next-people-paseo` / `next-asset-hub-paseo` `3007000`
+  (individuality v0.3.7). People drops the `GameAsInvited` transaction
+  extension along with Game's invites, and its transaction version moves to 8;
+  Asset Hub keeps the gateway limits in `DotnsGateway::Limits` storage, which
+  the writer already reads. `3006000` stays in `KNOWN_RUNTIMES`, so a binary
+  pointed at a node that has not upgraded yet still signs.
+- **turn: proof requests queue through a burst instead of failing at once.**
+  A `POST /api/v1/turn/issue-with-proof` that finds every verification slot
+  busy now queues for up to `TURN_PROOF_MAX_WAIT_MS` (default 3000) behind at
+  most `TURN_PROOF_MAX_WAITERS` others (default 1024), instead of 50 ms behind
+  64. When players refresh credentials together before a game, the queue
+  absorbs the burst rather than answering 503. The 503 body and
+  `Retry-After: 1` are unchanged. New metrics: `dub_turn_proof_busy_total{reason}`,
+  `dub_turn_proof_wait_seconds` and `dub_turn_proof_verify_seconds`; saturation
+  also logs one throttled `warn`. Two new examples size the route:
+  `verify_throughput` measures verification cost, and `proof_load` fires many
+  players at `issue-with-proof` with the app's retry policy — see "TURN proof
+  issuance capacity" in `docs/operations.md`.
+
+- **`username-indexer` takes the People SS58 prefix from `PEOPLE_SS58_PREFIX`
+  instead of the vendored People metadata.** It is required, with no default,
+  and must be below 16384. Accounts still render with the People prefix, as
+  before; this is the first step off the vendored metadata, so the prefix no
+  longer depends on which `DUB_NETWORK` the binary was built for. The Helm chart
+  refuses to render the indexer or `all-in-one` without it, and the release
+  bundles set it per network. The indexer stamps the prefix next to its
+  checkpoint (`sync_state.ss58_prefix`, a new migration) and rebuilds the
+  projection when `PEOPLE_SS58_PREFIX` no longer matches it, so correcting a
+  wrong value re-renders every account rather than only those that change
+  later. An existing checkpoint is adopted with the configured prefix on the
+  first boot.
+- **Every chain connection logs the live runtime's `spec_name`** beside its
+  `spec_version` and `transaction_version`.
+- **invite-tickets: Game invitation tickets are retired** (`testnet` builds).
+  The People runtime no longer has `Game.set_invite_ticket` or
+  `sign_up_with_invite`, so joining a game takes devicehood or personhood.
+  `ProofOfInk` is now the only DIM.
+  - `POST /api/v1/invitation-ticket/claim` with `"dim": "Game"` returns
+    **`410 Gone`** (`{"error": "Game invitation tickets are retired. …"}`)
+    before any other validation. Any other unknown `dim` still returns the
+    `400` field error, whose message now lists only `"ProofOfInk"`.
+  - `invite-tickets-pool` no longer mints Game tickets. `POOL_DIMS` now
+    defaults to `ProofOfInk` (`.env.example`, compose and the chart too). An
+    environment that still names `Game` gets a deprecation `WARN` and the
+    entry is skipped. `POOL_DIMS=Game` on its own fails at boot.
+  - Game rows already in the `invite_tickets` table stay there and are never
+    claimed. No migration.
+
+### Fixed
+
+- **An account gets one device name.** A second claim for the same
+  candidate account could land a second name on Asset Hub: the writer read
+  `PeopleLite::AlreadyRegistered` ("the candidate is already registered") as
+  "this row landed", marked the duplicate `ASSIGNED`, and the dotNS lane then
+  reserved its label too. The usual trigger was a client re-sending a claim
+  after a lost response: the re-send asked for the first claim's digits, got a
+  `409`, and the app claimed the next free digit.
+  - `POST /api/v1/usernames` for a candidate that already holds a claim (any
+    status but `FAILED_TERMINAL`, from any subject) answers `202` with that
+    claim's username, and its queue standing while it is `QUEUED`. Nothing new
+    is stored. It is checked once the signatures verify and before the digit
+    and reservation checks, and again under a per-candidate lock at insert, so
+    concurrent copies of one claim store one row. A claim refused by any later
+    check (its digits, its reserved name, a device gate) is answered the same
+    way if the account holds a claim by then: the first copy of a re-sent
+    claim, still being stored when the re-send was checked, is what took them.
+  - With no claim in the outbox, a device name in Asset Hub's
+    `DotnsGateway::AccountNames` for the candidate is answered the same way.
+    `device-attestation-api` reads that storage entry on Asset Hub, keyed by
+    account, for the `lite.label` bytes.
+  - The account is matched by its 32 bytes, whatever SS58 prefix the client
+    spelled it with: the same account under two prefixes is one account.
+  - An `ASSIGNED` claim whose dotNS half ended `FAILED_TERMINAL`, `EXPIRED` or
+    `ABANDONED` still answers for the account (People registered it for good).
+    A request for the same name that carries a newer `dotns` signature
+    re-opens that dotNS half instead of being stored, so the account can still
+    get its name on Asset Hub.
+  - The writer assigns a row on `AlreadyRegistered` only when the chain shows
+    the row's own name owned by the candidate; otherwise it fails the row, and
+    its dotNS half is `ABANDONED`. When the owner read itself fails, the row is
+    re-queued without spending an attempt. On a runtime without usernames,
+    where the chain cannot tell one row's registration from another's, it
+    never assigns a People row while another row for the same candidate is
+    `ASSIGNED`. On one that keeps usernames the chain's read of the row's own
+    name decides; when that assigns a row while another is `ASSIGNED`, only one
+    of their dotNS halves stays open.
+  - Accounts that already hold two names on Asset Hub keep them; nothing is
+    reverted. Migration `0016` closes, once, the open dotNS half of every
+    duplicate the old writer left `ASSIGNED`, so it is never submitted: a row
+    whose account already has an `ASSIGNED` row that is reserved, in flight, or
+    open and stored first gets `dotns_status = 'ABANDONED'`. An older row whose
+    dotNS half is dead never closes another's. The dotNS lane applies the same
+    rule before every claim, so a duplicate a writer of the previous release
+    assigns after the migration ran (during a rolling deploy) is closed too,
+    with a `closed dotNS halves of duplicate claims` warning. Migration `0015` adds the
+    generated `candidate_key` column (and the `ss58_account_key` function it is
+    derived with) and an index on it for the per-candidate reads; it rewrites
+    `username_reservations` once.
+
 ## [0.10.0] - 2026-12-02
 
 Runtime versions this release targets:
@@ -988,7 +1241,9 @@ same build:
   the literal placeholder `<base64-secret>`, and `turn-api` refuses to boot on
   invalid base64 — so the documented quickstart crash-looped one service.
 
-[Unreleased]: https://github.com/paritytech/device-uniqueness-backend-community/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/paritytech/device-uniqueness-backend-community/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.12.0
+[0.11.0]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.11.0
 [0.10.0]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.10.0
 [0.9.0]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.9.0
 [0.8.2]: https://github.com/paritytech/device-uniqueness-backend-community/releases/tag/v0.8.2

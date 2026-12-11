@@ -1,5 +1,5 @@
 # EXAMPLE environment overlay — the SMALL topology: four workloads instead of
-# eight (two on a `polkadot` build).
+# eight (three on polkadot-test).
 #
 # One `all-in-one` process serves all five HTTP surfaces on one port, with the
 # route table compiled in; the single-instance workers stay separate, because
@@ -26,7 +26,6 @@
 
 global:
   envId: TODO-env-id
-  network: testnet
 
   # Required. Absent by default, so this topology cannot be inherited by copying
   # another values file: the chart refuses to render without it.
@@ -38,12 +37,13 @@ global:
   env:
     PEOPLE_RPC_URL: TODO-wss-people-rpc
     ASSET_HUB_RPC_URL: TODO-wss-asset-hub-rpc   # same network as PEOPLE_RPC_URL
+    PEOPLE_SS58_PREFIX: TODO-people-ss58-prefix   # "42" on paseo-next-v2, "0" on polkadot-test
     PEOPLE_NETWORK: paseo
     QUEUE_ENABLED: "false"
     ATTESTER_ACCOUNT: TODO-attester-ss58
     JWT_ED25519_PUBLIC_KEY: TODO-0x-ed25519-public-key
   inviters:
-    invite: TODO-inviter-ss58   # owns its own nonce lane; testnet only
+    invite: TODO-inviter-ss58   # owns its own nonce lane; not on polkadot-test
 
 workloads:
   # The merged HTTP tier.
@@ -68,9 +68,10 @@ workloads:
   notify-relay:
     enabled: false
 
-  # The workers are unchanged — they belong to BOTH topologies. On a `polkadot`
-  # build also disable invite-tickets-pool, and drop INVITE_TICKETS_DATABASE_URL
-  # from all-in-one's secretKeys and from `secrets` below.
+  # The workers are unchanged — they belong to BOTH topologies. On polkadot-test,
+  # whose People runtime has no ProofOfInk, also disable invite-tickets-pool, and drop all-in-one's
+  # INVITE_TICKETS_DATABASE_URL from `secrets` below: set, all-in-one mounts
+  # invite-tickets and refuses to start on a runtime without ProofOfInk.
 
 # The merged process file-serves the committed API reference itself (the same
 # artifact, from GATEWAY_DOCS_ROOT), so the static docs workload is not needed.
@@ -78,10 +79,11 @@ docs:
   enabled: false
 
 secrets:
-  # One secret set, matching all-in-one's hand-enumerated `secretKeys` (plus the
-  # TURN credential its TURN_PROVIDER selects). The per-service entries must be
-  # absent: a secret left behind under a disabled workload is a credential
-  # nobody deploys and nobody rotates, and the chart rejects it.
+  # One secret set, matching all-in-one's hand-enumerated `secretKeys`, plus the
+  # optional ones this environment uses: the TURN credential its TURN_PROVIDER
+  # selects and, to serve claims, INVITE_TICKETS_DATABASE_URL. The per-service
+  # entries must be absent: a secret left behind under a disabled workload is a
+  # credential nobody deploys and nobody rotates, and the chart rejects it.
   all-in-one:
     DEVICE_ATTESTATION_DATABASE_URL: ref+vault://TODO/dub#DEVICE_ATTESTATION_DATABASE_URL
     INDEXER_DATABASE_URL: ref+vault://TODO/dub#INDEXER_DATABASE_URL
