@@ -59,14 +59,23 @@ jobs:
       # The People runtime baked into the image (docker-bake.hcl reads it).
       DUB_NETWORK: polkadot
     steps:
+      # Only a run's first attempt may publish: dispatch again instead of re-running.
+      - name: Require the first attempt
+        env:
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$RUN_ATTEMPT" != "1" ]; then
+            echo "::error::a re-run cannot publish (attempt $RUN_ATTEMPT); dispatch production-image.yml again"
+            exit 1
+          fi
+
       - name: Require production configuration
         env:
           IMAGE_REGISTRY: ${{ vars.IMAGE_REGISTRY }}
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
         run: |
           missing=0
-          for name in IMAGE_REGISTRY GCP_WORKLOAD_IDENTITY_PROVIDER GCP_SERVICE_ACCOUNT; do
+          for name in IMAGE_REGISTRY GCP_WORKLOAD_IDENTITY_PROVIDER; do
             if [ -z "${!name}" ]; then
               echo "::error::$name is not set in the production environment"
               missing=1
@@ -97,10 +106,11 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      # No service_account: the registry grants this job's federated principal itself, so no
+      # service account is impersonated.
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
         with:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
 
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
 
